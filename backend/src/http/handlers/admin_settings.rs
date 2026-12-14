@@ -19,6 +19,7 @@ pub struct AdminSessionResponse {
     pub is_client_settings_member: bool,
     /// `AUTH__GLOBAL_ADMIN_USER_IDS` / `AUTH__AUTH_SERVICE_DEPLOYMENT_ADMINS` allowlist: full-tenant admin API scope.
     pub is_deployment_global_admin: bool,
+    pub totp_enabled: bool,
 }
 
 pub async fn get_admin_session(
@@ -44,10 +45,20 @@ pub async fn get_admin_session(
     .await
     .map_err(|e| AppError::Internal(e.to_string()))?;
 
+    let totp_enabled: bool =
+        sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = $1 AND tenant_id = $2")
+            .bind(user_id)
+            .bind(tenant_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .unwrap_or(false);
+
     Ok(Json(AdminSessionResponse {
         is_admin,
         is_client_settings_member,
         is_deployment_global_admin,
+        totp_enabled,
     }))
 }
 

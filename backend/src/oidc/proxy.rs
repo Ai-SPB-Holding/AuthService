@@ -1,11 +1,14 @@
-use reqwest::Client;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
+use crate::http::instrumented_http::InstrumentedHttpClient;
 use crate::services::errors::AppError;
+use crate::services::ip_traffic::IpTrafficService;
 
 #[derive(Clone)]
 pub struct OidcProxy {
-    client: Client,
+    client: InstrumentedHttpClient,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,27 +20,18 @@ pub struct OidcMetadata {
     pub jwks_uri: String,
 }
 
-impl Default for OidcProxy {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OidcProxy {
-    pub fn new() -> Self {
+    pub fn new(traffic: Arc<IpTrafficService>) -> Self {
         Self {
-            client: Client::new(),
+            client: InstrumentedHttpClient::new(traffic),
         }
     }
 
     pub async fn fetch_metadata(&self, metadata_url: &str) -> Result<OidcMetadata, AppError> {
         self.client
             .get(metadata_url)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("oidc metadata fetch failed: {e}")))?
             .json::<OidcMetadata>()
             .await
-            .map_err(|e| AppError::Internal(format!("oidc metadata parse failed: {e}")))
+            .map_err(|e| AppError::Internal(format!("oidc metadata fetch failed: {e}")))
     }
 }

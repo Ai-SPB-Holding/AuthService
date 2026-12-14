@@ -2,6 +2,25 @@
 pub const DEFAULT_DIRECT: &str = "direct";
 /// Default for `POST /admin/users` (dashboard form).
 pub const DEFAULT_DASHBOARD: &str = "dashboard";
+/// Prefix for users created via dev portal (`POST /dev-portal/clients/:id/users`).
+pub const DEV_PORTAL_PREFIX: &str = "devportal:";
+
+pub fn dev_portal_registration_source(client_id: &str) -> String {
+    format!("{DEV_PORTAL_PREFIX}{client_id}")
+}
+
+/// Dev portal test users skip forced Authenticator enrollment email on login.
+pub fn is_dev_portal_provisioned_user(
+    registration_source: &str,
+    oauth_client_id: &str,
+    email_verified: bool,
+) -> bool {
+    if registration_source == dev_portal_registration_source(oauth_client_id) {
+        return true;
+    }
+    // Legacy dev portal rows (registration_source = client_id only) + explicit email_verified.
+    email_verified && registration_source == oauth_client_id
+}
 
 /// Trims, length cap, rejects control characters.
 pub fn parse_registration_source(input: Option<&str>, default: &str) -> Result<String, String> {
@@ -23,7 +42,9 @@ pub fn parse_registration_source(input: Option<&str>, default: &str) -> Result<S
 
 #[cfg(test)]
 mod tests {
-    use super::parse_registration_source;
+    use super::{
+        is_dev_portal_provisioned_user, parse_registration_source,
+    };
 
     #[test]
     fn default_when_none() {
@@ -36,5 +57,24 @@ mod tests {
             parse_registration_source(Some("  make-auth-service  "), "direct").unwrap(),
             "make-auth-service"
         );
+    }
+
+    #[test]
+    fn dev_portal_provisioned_user() {
+        assert!(is_dev_portal_provisioned_user(
+            "devportal:gJJf0FE6nF",
+            "gJJf0FE6nF",
+            false,
+        ));
+        assert!(is_dev_portal_provisioned_user(
+            "gJJf0FE6nF",
+            "gJJf0FE6nF",
+            true,
+        ));
+        assert!(!is_dev_portal_provisioned_user(
+            "gJJf0FE6nF",
+            "gJJf0FE6nF",
+            false,
+        ));
     }
 }

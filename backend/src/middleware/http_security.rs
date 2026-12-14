@@ -42,7 +42,9 @@ pub async fn security_response_headers(
         HeaderValue::from_static("nosniff"),
     );
 
-    if state.config.server.x_frame_options_deny {
+    // Embedded login uses CSP frame-ancestors; global DENY would block iframe embedding.
+    let skip_frame_deny = path == "/embedded-login";
+    if state.config.server.x_frame_options_deny && !skip_frame_deny {
         let _ = headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     }
 

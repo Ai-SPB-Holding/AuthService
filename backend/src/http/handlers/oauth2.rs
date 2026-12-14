@@ -153,15 +153,15 @@ pub async fn token(
                     "token_type": token_type,
                     "expires_in": expires_in,
                 }),
-                crate::services::auth_service::LoginResult::ClientTotpEnrollEmailRequired {
-                    client_totp_enroll_email_required,
-                    email_verification_token,
+                crate::services::auth_service::LoginResult::ClientTotpEnrollmentRequired {
+                    client_totp_enrollment_required,
+                    enrollment_token,
                     token_type,
                     expires_in,
                     oauth_client_id,
                 } => json!({
-                    "client_totp_enroll_email_required": client_totp_enroll_email_required,
-                    "email_verification_token": email_verification_token,
+                    "client_totp_enrollment_required": client_totp_enrollment_required,
+                    "enrollment_token": enrollment_token,
                     "token_type": token_type,
                     "expires_in": expires_in,
                     "oauth_client_id": oauth_client_id,
@@ -231,6 +231,26 @@ pub async fn token(
                     access_aud,
                     client_secret_merged.as_deref(),
                     creds_src,
+                )
+                .await?;
+            let mut m =
+                serde_json::to_value(&pair).map_err(|e| AppError::Internal(e.to_string()))?;
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("token_type".to_string(), json!("Bearer"));
+            }
+            Ok(Json(m))
+        }
+        "client_credentials" => {
+            let cid = client_id_merged
+                .as_deref()
+                .ok_or_else(|| AppError::Validation("client_id is required".to_string()))?;
+            let pair = state
+                .auth
+                .client_credentials_grant(
+                    cid,
+                    client_secret_merged.as_deref(),
+                    creds_src,
+                    access_aud,
                 )
                 .await?;
             let mut m =
@@ -323,6 +343,9 @@ fn build_oauth2_authorize_url(state: &AppState, q: &AuthorizeQuery) -> String {
     if let Some(ref sc) = q.scope {
         let _ = write!(&mut s, "&scope={}", urlencoding::encode(sc));
     }
+    if let Some(ref st) = q.state {
+        let _ = write!(&mut s, "&state={}", urlencoding::encode(st));
+    }
     if let Some(ref n) = q.nonce {
         let _ = write!(&mut s, "&nonce={}", urlencoding::encode(n));
     }
@@ -342,7 +365,7 @@ pub async fn authorize(
     }
 
     if let Some(login) = &state.config.oidc.login_url
-        && jar.get(IDP_SESSION_COOKIE).is_none()
+        && oidc::authorize_requires_login(&jar, q.prompt.as_deref())
     {
         let current = build_oauth2_authorize_url(&state, &q);
         let to = format!(
@@ -364,22 +387,15 @@ pub async fn authorize(
     let user_sub = Uuid::parse_str(&sess.sub).map_err(|_| AppError::Unauthorized)?;
     let tenant_id_sess = Uuid::parse_str(&sess.tenant_id).map_err(|_| AppError::Unauthorized)?;
 
-    let client_row = sqlx::query(
-        "SELECT id, tenant_id, allowed_redirect_uris, scopes, COALESCE(mfa_policy, 'off') AS mfa_policy,
-                client_type, COALESCE(require_pkce, true) AS require_pkce, pkce_methods
-         FROM clients WHERE client_id = $1 AND tenant_id = $2",
+    let client_row = client_oauth::resolve_client_for_tenant(
+        &state.pool,
+        &q.client_id,
+        tenant_id_sess,
     )
-    .bind(&q.client_id)
-    .bind(tenant_id_sess)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Validation("unknown client_id".to_string()))?;
+    .await?;
 
     let oauth_client_row_id: Uuid = client_row.get("id");
-    let tenant_id: Uuid = client_row.get("tenant_id");
-    if tenant_id != tenant_id_sess {
-        return Err(AppError::Forbidden);
-    }
+    let tenant_id = tenant_id_sess;
 
     client_oauth::authorize_pkce_ok(
         &client_row,
@@ -398,7 +414,9 @@ pub async fn authorize(
     }
 
     if state.config.oidc.client_mfa_enforce {
-        let mfa_policy: String = client_row.get("mfa_policy");
+        let mfa_policy: String = client_row
+            .try_get("mfa_policy")
+            .unwrap_or_else(|_| "off".to_string());
         if mfa_policy == "required" {
             let ok = state
                 .totp

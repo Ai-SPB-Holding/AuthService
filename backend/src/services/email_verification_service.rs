@@ -136,6 +136,7 @@ impl EmailVerificationService {
         &self,
         tenant_id: Uuid,
         oauth_client_id: &str,
+        oauth_client_row_id: Uuid,
         email: &str,
         password_hash: &str,
         registration_source: &str,
@@ -157,21 +158,23 @@ impl EmailVerificationService {
         let expires_at = Utc::now() + chrono::Duration::hours(24);
         let mut tx = self.pool.begin().await?;
         sqlx::query(
-            "DELETE FROM embedded_pending_registrations WHERE tenant_id = $1 AND LOWER(email) = LOWER($2)",
+            "DELETE FROM embedded_pending_registrations WHERE tenant_id = $1 AND oauth_client_row_id = $2 AND LOWER(email) = LOWER($3)",
         )
         .bind(tenant_id)
+        .bind(oauth_client_row_id)
         .bind(email)
         .execute(&mut *tx)
         .await?;
 
         sqlx::query(
             "INSERT INTO embedded_pending_registrations
-             (id, tenant_id, oauth_client_id, email, password_hash, registration_source, expires_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+             (id, tenant_id, oauth_client_id, oauth_client_row_id, email, password_hash, registration_source, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(pending_id)
         .bind(tenant_id)
         .bind(oauth_client_id)
+        .bind(oauth_client_row_id)
         .bind(email)
         .bind(password_hash)
         .bind(registration_source)

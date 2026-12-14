@@ -66,9 +66,10 @@ pub enum LoginResult {
         token_type: &'static str,
         expires_in: u64,
     },
-    ClientTotpEnrollEmailRequired {
-        client_totp_enroll_email_required: bool,
-        email_verification_token: String,
+    /// Client MFA required and user has no Authenticator yet — show QR/secret enrollment.
+    ClientTotpEnrollmentRequired {
+        client_totp_enrollment_required: bool,
+        enrollment_token: String,
         token_type: &'static str,
         expires_in: u64,
         oauth_client_id: String,
@@ -102,10 +103,12 @@ pub struct AuthService<R: UserRepository> {
     pub max_client_access_ttl_seconds: u64,
     /// Cap for per-client `refresh_ttl_seconds` (`AUTH__MAX_CLIENT_REFRESH_TTL_SECONDS`).
     pub max_client_refresh_ttl_seconds: u64,
+    pub password_reset_ttl_seconds: u64,
+    pub login_captcha_after_failures: u32,
 }
 
 impl<R: UserRepository> AuthService<R> {
-    fn redis_key(&self, raw: &str) -> String {
+    pub fn redis_key(&self, raw: &str) -> String {
         let p = self.redis_prefix.trim();
         if p.is_empty() {
             return raw.trim().to_string();
@@ -116,6 +119,45 @@ impl<R: UserRepository> AuthService<R> {
         }
         let raw = raw.trim().trim_start_matches(':');
         format!("{pref}{raw}")
+    }
+
+    fn mfa_redis_unavailable(e: redis::RedisError) -> AppError {
+        tracing::error!(error = %e, "mfa step-up redis");
+        AppError::ServiceUnavailable("mfa_step_up_unavailable".to_string())
+    }
+
+    /// One-time Redis binding for MFA step-up (consumed in [`Self::login_mfa`]).
+    async fn bind_mfa_stepup_once(&self, jti: &str) -> Result<(), AppError> {
+        let mfa_key = self.redis_key(&format!("mfa_su:{jti}"));
+        let mut r = self.redis.clone();
+        r.set_ex::<_, _, ()>(&mfa_key, "1", self.jwt.mfa_stepup_ttl() as u64)
+            .await
+            .map_err(Self::mfa_redis_unavailable)?;
+        Ok(())
+    }
+
+    /// Returns `true` if the step-up slot existed and was consumed (GETDEL or GET+DEL fallback).
+    async fn consume_mfa_stepup_once(&self, jti: &str) -> Result<bool, AppError> {
+        let mfa_key = self.redis_key(&format!("mfa_su:{jti}"));
+        let mut r = self.redis.clone();
+        match r.get_del::<_, Option<String>>(&mfa_key).await {
+            Ok(v) => return Ok(v.is_some()),
+            Err(e) => {
+                tracing::warn!(error = %e, jti = %jti, "GETDEL failed; falling back to GET+DEL");
+            }
+        }
+        let present: Option<String> = r
+            .get(&mfa_key)
+            .await
+            .map_err(Self::mfa_redis_unavailable)?;
+        if present.is_none() {
+            return Ok(false);
+        }
+        let _: () = r
+            .del(&mfa_key)
+            .await
+            .map_err(Self::mfa_redis_unavailable)?;
+        Ok(true)
     }
 
     /// Combine DB overrides with JWT defaults and operator caps (`AUTH__MAX_CLIENT_*`).
@@ -288,19 +330,18 @@ impl<R: UserRepository> AuthService<R> {
                                             .to_string(),
                                     ));
                             }
-                            let (_v, email_jwt, exp) = self
-                                .ev
-                                .start_client_totp_enroll_email(
-                                    found.user.id,
-                                    found.user.tenant_id,
-                                    &found.user.email,
-                                    oc,
-                                )
-                                .await?;
-                            return Ok(LoginResult::ClientTotpEnrollEmailRequired {
-                                client_totp_enroll_email_required: true,
-                                email_verification_token: email_jwt,
-                                token_type: "email_verification",
+                            // Direct Authenticator enrollment (QR + secret) — no email gate.
+                            let (enrollment_token, exp) = self.jwt.mint_client_totp_enroll_after_email(
+                                found.user.id,
+                                found.user.tenant_id,
+                                &cmd.audience,
+                                client_row_id,
+                                oc,
+                            )?;
+                            return Ok(LoginResult::ClientTotpEnrollmentRequired {
+                                client_totp_enrollment_required: true,
+                                enrollment_token,
+                                token_type: "client_totp_enroll_setup",
                                 expires_in: exp,
                                 oauth_client_id: oc.to_string(),
                             });
@@ -315,14 +356,7 @@ impl<R: UserRepository> AuthService<R> {
                                 "client",
                                 Some(client_row_id),
                             )?;
-                            let mfa_key = self.redis_key(&format!("mfa_su:{jti}"));
-                            let mut r = self.redis.clone();
-                            if let Err(e) = r
-                                .set_ex::<_, _, ()>(mfa_key, "1", self.jwt.mfa_stepup_ttl() as u64)
-                                .await
-                            {
-                                tracing::warn!(error = %e, "mfa_su redis set");
-                            }
+                            self.bind_mfa_stepup_once(&jti).await?;
                             return Ok(LoginResult::MfaRequired {
                                 mfa_required: true,
                                 step_up_token: step,
@@ -349,14 +383,7 @@ impl<R: UserRepository> AuthService<R> {
                 found.user.tenant_id,
                 &cmd.audience,
             )?;
-            let mfa_key = self.redis_key(&format!("mfa_su:{jti}"));
-            let mut r = self.redis.clone();
-            if let Err(e) = r
-                .set_ex::<_, _, ()>(mfa_key, "1", self.jwt.mfa_stepup_ttl() as u64)
-                .await
-            {
-                tracing::warn!(error = %e, "mfa_su redis set");
-            }
+            self.bind_mfa_stepup_once(&jti).await?;
             return Ok(LoginResult::MfaRequired {
                 mfa_required: true,
                 step_up_token: step,
@@ -400,24 +427,28 @@ impl<R: UserRepository> AuthService<R> {
 
     /// Complete TOTP after password step (`step_up_token` from [`LoginResult::MfaRequired`]).
     pub async fn login_mfa(&self, step_up_token: &str, code: &str) -> Result<TokenPair, AppError> {
-        let c = self.jwt.verify_mfa_stepup(step_up_token)?;
-        let mfa_key = self.redis_key(&format!("mfa_su:{}", c.jti));
-        let mut r = self.redis.clone();
-        let consumed: Option<String> = r
-            .get_del(mfa_key)
-            .await
-            .map_err(|_| AppError::Unauthorized)?;
-        if consumed.is_none() {
-            return Err(AppError::Unauthorized);
+        let c = self
+            .jwt
+            .verify_mfa_stepup(step_up_token)
+            .map_err(|_| AppError::UnauthorizedWithReason("mfa_step_up_invalid".to_string()))?;
+        if !self.consume_mfa_stepup_once(&c.jti).await? {
+            tracing::warn!(jti = %c.jti, "mfa step-up redis key missing or already consumed");
+            return Err(AppError::UnauthorizedWithReason(
+                "mfa_step_up_expired_or_used".to_string(),
+            ));
         }
-        let user_id = Uuid::parse_str(&c.sub).map_err(|_| AppError::Unauthorized)?;
-        let tenant_id = Uuid::parse_str(&c.tenant_id).map_err(|_| AppError::Unauthorized)?;
+        let user_id = Uuid::parse_str(&c.sub)
+            .map_err(|_| AppError::UnauthorizedWithReason("mfa_step_up_invalid".to_string()))?;
+        let tenant_id = Uuid::parse_str(&c.tenant_id)
+            .map_err(|_| AppError::UnauthorizedWithReason("mfa_step_up_invalid".to_string()))?;
         let oauth_client_for_refresh = if c.mfa_ctx == "client" {
             let row_id = c
                 .oauth_client_row_id
                 .as_ref()
                 .and_then(|s| Uuid::parse_str(s).ok())
-                .ok_or(AppError::Unauthorized)?;
+                .ok_or_else(|| {
+                    AppError::UnauthorizedWithReason("mfa_step_up_invalid".to_string())
+                })?;
             let pub_cid: String = sqlx::query_scalar(
                 "SELECT client_id::text FROM clients WHERE id = $1 AND tenant_id = $2",
             )
@@ -425,15 +456,29 @@ impl<R: UserRepository> AuthService<R> {
             .bind(tenant_id)
             .fetch_optional(&self._pool)
             .await?
-            .ok_or(AppError::Unauthorized)?;
-            self.totp
+            .ok_or_else(|| {
+                AppError::UnauthorizedWithReason("mfa_step_up_invalid".to_string())
+            })?;
+            if let Err(e) = self
+                .totp
                 .verify_client_login_totp(user_id, tenant_id, row_id, &pub_cid, code)
-                .await?;
+                .await
+            {
+                if matches!(e, AppError::Unauthorized) {
+                    tracing::warn!(user_id = %user_id, jti = %c.jti, "client mfa totp verification failed");
+                    return Err(AppError::UnauthorizedWithReason("mfa_totp_invalid".to_string()));
+                }
+                return Err(e);
+            }
             Some(pub_cid)
         } else {
-            self.totp
-                .verify_login_totp(user_id, tenant_id, code)
-                .await?;
+            if let Err(e) = self.totp.verify_login_totp(user_id, tenant_id, code).await {
+                if matches!(e, AppError::Unauthorized) {
+                    tracing::warn!(user_id = %user_id, jti = %c.jti, "mfa login totp verification failed");
+                    return Err(AppError::UnauthorizedWithReason("mfa_totp_invalid".to_string()));
+                }
+                return Err(e);
+            }
             None
         };
         let roles = self.load_role_names(tenant_id, user_id).await?;
@@ -727,13 +772,49 @@ impl<R: UserRepository> AuthService<R> {
             .await
     }
 
+    /// OAuth2 `client_credentials` grant for machine clients (e.g. Mail Sync workers).
+    pub async fn client_credentials_grant(
+        &self,
+        client_id: &str,
+        client_secret: Option<&str>,
+        creds_source: ClientCredentialsSource,
+        audience: &str,
+    ) -> Result<TokenPair, AppError> {
+        let ctx = client_oauth::resolve_client_credentials_grant(
+            &self._pool,
+            client_id,
+            client_secret,
+            creds_source,
+        )
+        .await?;
+        let permissions = ctx.scopes.clone();
+        let access = self.jwt.mint_access_token(
+            ctx.client_row_id,
+            ctx.tenant_id,
+            audience,
+            vec!["service".to_string()],
+            permissions,
+            true,
+            Some(ctx.scopes.join(" ")),
+            None,
+            None,
+        )?;
+        Ok(TokenPair {
+            access_token: access,
+            refresh_token: String::new(),
+            token_type: "Bearer".to_string(),
+            expires_in: self.jwt.access_ttl_seconds() as u64,
+            id_token: None,
+        })
+    }
+
     /// Access token for OIDC userinfo: issuer/signature OK and `aud` is admin API audience or a registered OAuth client.
     pub async fn verify_access_token_for_userinfo(
         &self,
         token: &str,
         admin_api_audience: &str,
     ) -> Result<crate::security::jwt::AccessClaims, AppError> {
-        let claims = self.jwt.verify_access_any_audience(token)?;
+        let claims = self.verify_access_with_revocation(token).await?;
         let aud = claims.aud.trim();
         if aud.is_empty() {
             return Err(AppError::Unauthorized);
@@ -785,21 +866,144 @@ impl<R: UserRepository> AuthService<R> {
         Ok(())
     }
 
+    /// Redis denylist for stolen access JWTs (`atrej:{jti}`) and revoked sessions (`asessrev:{sid}`).
+    pub async fn is_access_revoked(&self, claims: &crate::security::jwt::AccessClaims) -> bool {
+        let mut conn = self.redis.clone();
+        if let Some(ref jti) = claims.jti {
+            let key = self.redis_key(&format!("atrej:{jti}"));
+            if conn.exists::<_, bool>(&key).await.unwrap_or(false) {
+                return true;
+            }
+        }
+        if let Some(ref sid) = claims.sid {
+            let key = self.redis_key(&format!("asessrev:{sid}"));
+            if conn.exists::<_, bool>(&key).await.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub async fn reject_access_jti(&self, jti: &str, exp_unix: usize) {
+        let now = Utc::now().timestamp() as usize;
+        let ttl = exp_unix.saturating_sub(now).max(1) as u64;
+        let mut conn = self.redis.clone();
+        let key = self.redis_key(&format!("atrej:{jti}"));
+        let _: () = conn.set_ex(key, "1", ttl).await.unwrap_or(());
+    }
+
+    pub async fn mark_session_access_revoked(&self, session_id: Uuid) {
+        let ttl = self.jwt.access_ttl_seconds().max(1) as u64;
+        let mut conn = self.redis.clone();
+        let key = self.redis_key(&format!("asessrev:{session_id}"));
+        let _: () = conn.set_ex(key, "1", ttl).await.unwrap_or(());
+    }
+
+    /// Decode access JWT, check revocation denylist and bound refresh session.
+    pub async fn verify_access_with_revocation(
+        &self,
+        token: &str,
+    ) -> Result<crate::security::jwt::AccessClaims, AppError> {
+        let claims = self.jwt.verify_access_any_audience(token)?;
+        if self.is_access_revoked(&claims).await {
+            return Err(AppError::Unauthorized);
+        }
+        self.ensure_access_session_active(&claims).await?;
+        Ok(claims)
+    }
+
+    /// User-facing Bearer routes must not accept admin-dashboard audience tokens.
+    pub async fn verify_access_for_user_routes(
+        &self,
+        token: &str,
+        admin_audience: &str,
+    ) -> Result<crate::security::jwt::AccessClaims, AppError> {
+        let claims = self.verify_access_with_revocation(token).await?;
+        if claims.aud == admin_audience {
+            return Err(AppError::Unauthorized);
+        }
+        Ok(claims)
+    }
+
     async fn revoke_refresh_family(&self, tenant_id: Uuid, family_id: Uuid) {
-        if let Err(e) = sqlx::query(
-            "UPDATE refresh_tokens SET revoked = true, session_status = 'revoked', revoked_at = NOW()
-             WHERE tenant_id = $1 AND token_family_id = $2",
-        )
-        .bind(tenant_id)
-        .bind(family_id)
-        .execute(&self._pool)
-        .await
+        if let Err(e) = self
+            .revoke_refresh_family_result(tenant_id, family_id)
+            .await
         {
             tracing::warn!(error = %e, "revoke_refresh_family");
         }
     }
 
+    /// Revoke every refresh row in a logical session (token family).
+    pub async fn revoke_refresh_family_result(
+        &self,
+        tenant_id: Uuid,
+        family_id: Uuid,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked = true, session_status = 'revoked', revoked_at = NOW()
+             WHERE tenant_id = $1 AND COALESCE(token_family_id, id) = $2",
+        )
+        .bind(tenant_id)
+        .bind(family_id)
+        .execute(&self._pool)
+        .await?;
+
+        let ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM refresh_tokens
+             WHERE tenant_id = $1 AND COALESCE(token_family_id, id) = $2",
+        )
+        .bind(tenant_id)
+        .bind(family_id)
+        .fetch_all(&self._pool)
+        .await?;
+
+        for id in ids {
+            self.mark_session_access_revoked(id).await;
+        }
+        Ok(())
+    }
+
+    /// Resolve a refresh row id to its family and revoke the whole chain.
+    pub async fn revoke_session_family_by_row_id(
+        &self,
+        row_id: Uuid,
+        tenant_id: Uuid,
+        user_id: Option<Uuid>,
+    ) -> Result<(), AppError> {
+        let row = sqlx::query(
+            "SELECT tenant_id, user_id, COALESCE(token_family_id, id) AS family_id
+             FROM refresh_tokens WHERE id = $1",
+        )
+        .bind(row_id)
+        .fetch_optional(&self._pool)
+        .await?;
+
+        let Some(row) = row else {
+            return Err(AppError::NotFound);
+        };
+        let token_tenant: Uuid = row.get("tenant_id");
+        let token_user: Uuid = row.get("user_id");
+        let family_id: Uuid = row.get("family_id");
+
+        if token_tenant != tenant_id {
+            return Err(AppError::NotFound);
+        }
+        if user_id.is_some_and(|u| u != token_user) {
+            return Err(AppError::NotFound);
+        }
+
+        self.revoke_refresh_family_result(tenant_id, family_id)
+            .await
+    }
+
     pub async fn logout(&self, refresh_token: &str) -> Result<(), AppError> {
+        if let Ok(refresh_claims) = self.jwt.verify_refresh_issuer(refresh_token) {
+            if let Ok(session_id) = Uuid::parse_str(&refresh_claims.jti) {
+                self.mark_session_access_revoked(session_id).await;
+            }
+        }
+
         let th = refresh_token_hash(refresh_token);
         let mut conn = self.redis.clone();
         let rkey = self.redis_key(&format!("rrev:{th}"));
@@ -820,7 +1024,7 @@ impl<R: UserRepository> AuthService<R> {
         Ok(())
     }
 
-    async fn load_role_names(
+    pub(crate) async fn load_role_names(
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
@@ -843,7 +1047,7 @@ impl<R: UserRepository> AuthService<R> {
         }
     }
 
-    async fn load_permission_names(
+    pub(crate) async fn load_permission_names(
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
@@ -1721,6 +1925,224 @@ impl<R: UserRepository> AuthService<R> {
             Some(oauth_client_public_id),
         )
         .await
+    }
+
+    pub async fn login_failure_count(&self, tenant_id: Uuid, email: &str) -> u32 {
+        let key = self.redis_key(&format!("login:failed:{tenant_id}:{email}"));
+        let mut conn = self.redis.clone();
+        conn.get::<_, Option<i64>>(&key)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.max(0) as u32)
+            .unwrap_or(0)
+    }
+
+    pub async fn issue_login_captcha(&self) -> Result<(String, String), AppError> {
+        let a = (rand::random::<u8>() % 9) + 1;
+        let b = (rand::random::<u8>() % 9) + 1;
+        let answer = (a as i32 + b as i32).to_string();
+        let id = Uuid::new_v4().to_string();
+        let key = self.redis_key(&format!("captcha:{id}"));
+        let mut conn = self.redis.clone();
+        let _: () = conn
+            .set_ex(&key, &answer, 300)
+            .await
+            .map_err(|e| AppError::Internal(format!("captcha redis: {e}")))?;
+        Ok((id, format!("{a} + {b}")))
+    }
+
+    pub async fn verify_login_captcha(&self, captcha_id: &str, answer: &str) -> Result<(), AppError> {
+        let id = captcha_id.trim();
+        if id.is_empty() || id.len() > 64 {
+            return Err(AppError::Validation("invalid captcha_id".to_string()));
+        }
+        let key = self.redis_key(&format!("captcha:{id}"));
+        let mut conn = self.redis.clone();
+        let stored: Option<String> = conn
+            .get(&key)
+            .await
+            .map_err(|e| AppError::Internal(format!("captcha redis: {e}")))?;
+        if stored.as_deref() != Some(answer.trim()) {
+            return Err(AppError::Validation("incorrect captcha".to_string()));
+        }
+        let _: () = conn.del(&key).await.unwrap_or(());
+        Ok(())
+    }
+
+    /// Create a one-time reset token. Returns raw token when user exists (for outbound email); caller must not leak existence.
+    pub async fn request_password_reset(
+        &self,
+        tenant_id: Uuid,
+        email: &str,
+    ) -> Result<Option<String>, AppError> {
+        let email_norm = email.trim().to_lowercase();
+        let user_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM users WHERE tenant_id = $1 AND email_norm = $2",
+        )
+        .bind(tenant_id)
+        .bind(&email_norm)
+        .fetch_optional(&self._pool)
+        .await?;
+        let Some(user_id) = user_id else {
+            return Ok(None);
+        };
+
+        let raw = format!("{}-{}", Uuid::new_v4(), Uuid::new_v4());
+        let th = refresh_token_hash(&raw);
+        let ttl = self.password_reset_ttl_seconds.max(60);
+        let expires = Utc::now() + Duration::seconds(ttl as i64);
+        sqlx::query(
+            "INSERT INTO password_reset_tokens (tenant_id, user_id, token_hash, expires_at)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(&th)
+        .bind(expires)
+        .execute(&self._pool)
+        .await?;
+
+        Ok(Some(raw))
+    }
+
+    pub async fn confirm_password_reset(
+        &self,
+        raw_token: &str,
+        new_password: &str,
+    ) -> Result<(), AppError> {
+        if new_password.len() < 8 {
+            return Err(AppError::Validation(
+                "password must be at least 8 characters".to_string(),
+            ));
+        }
+        let th = refresh_token_hash(raw_token.trim());
+        let row = sqlx::query(
+            "SELECT id, tenant_id, user_id, expires_at FROM password_reset_tokens
+             WHERE token_hash = $1 AND used_at IS NULL",
+        )
+        .bind(&th)
+        .fetch_optional(&self._pool)
+        .await?;
+        let Some(row) = row else {
+            return Err(AppError::Validation("invalid or expired reset token".to_string()));
+        };
+        let id: Uuid = row.get("id");
+        let tenant_id: Uuid = row.get("tenant_id");
+        let user_id: Uuid = row.get("user_id");
+        let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
+        if expires_at < Utc::now() {
+            return Err(AppError::Validation("invalid or expired reset token".to_string()));
+        }
+
+        let hash = password::hash_password(new_password)
+            .map_err(|e| AppError::Internal(e))?;
+        let mut tx = self._pool.begin().await?;
+        sqlx::query(
+            "UPDATE credentials SET password_hash = $1 WHERE user_id = $2 AND tenant_id = $3",
+        )
+        .bind(&hash)
+        .bind(user_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE refresh_tokens SET revoked = true, session_status = 'revoked', revoked_at = NOW()
+             WHERE user_id = $1 AND tenant_id = $2 AND NOT revoked",
+        )
+        .bind(user_id)
+        .bind(tenant_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        crate::http::handlers::admin_portal::insert_audit_log(
+            &self._pool,
+            tenant_id,
+            Some(user_id),
+            "password.reset",
+            Some(&user_id.to_string()),
+            None,
+        )
+        .await;
+
+        Ok(())
+    }
+
+    pub async fn list_user_sessions(
+        &self,
+        user_id: Uuid,
+        tenant_id: Uuid,
+    ) -> Result<Vec<serde_json::Value>, AppError> {
+        let rows = sqlx::query(
+            r#"SELECT *
+               FROM (
+                 SELECT DISTINCT ON (COALESCE(rt.token_family_id, rt.id))
+                   COALESCE(rt.token_family_id, rt.id) AS token_family_id,
+                   rt.id,
+                   rt.expires_at,
+                   rt.revoked,
+                   rt.session_status,
+                   (
+                     SELECT MIN(r2.created_at)
+                     FROM refresh_tokens r2
+                     WHERE r2.tenant_id = rt.tenant_id
+                       AND r2.user_id = rt.user_id
+                       AND COALESCE(r2.token_family_id, r2.id) = COALESCE(rt.token_family_id, rt.id)
+                   ) AS created_at,
+                   (
+                     SELECT COUNT(*)::bigint
+                     FROM refresh_tokens r2
+                     WHERE r2.tenant_id = rt.tenant_id
+                       AND r2.user_id = rt.user_id
+                       AND COALESCE(r2.token_family_id, r2.id) = COALESCE(rt.token_family_id, rt.id)
+                   ) AS rotation_count
+                 FROM refresh_tokens rt
+                 WHERE rt.user_id = $1 AND rt.tenant_id = $2
+                 ORDER BY COALESCE(rt.token_family_id, rt.id), rt.created_at DESC
+               ) families
+               ORDER BY created_at DESC
+               LIMIT 50"#,
+        )
+        .bind(user_id)
+        .bind(tenant_id)
+        .fetch_all(&self._pool)
+        .await?;
+        let now = Utc::now();
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let expires_at: chrono::DateTime<Utc> = row.get("expires_at");
+            let revoked: bool = row.get("revoked");
+            let session_status: String = row
+                .try_get::<String, _>("session_status")
+                .unwrap_or_else(|_| "active".to_string());
+            let rotation_count: i64 = row.try_get("rotation_count").unwrap_or(1);
+            out.push(serde_json::json!({
+                "id": row.get::<Uuid, _>("id"),
+                "token_family_id": row.get::<Uuid, _>("token_family_id"),
+                "created_at": row.get::<chrono::DateTime<Utc>, _>("created_at"),
+                "expires_at": expires_at,
+                "revoked": revoked,
+                "session_status": session_status,
+                "rotation_count": rotation_count,
+                "is_active": !revoked && session_status == "active" && expires_at > now,
+            }));
+        }
+        Ok(out)
+    }
+
+    pub async fn revoke_user_session(
+        &self,
+        user_id: Uuid,
+        tenant_id: Uuid,
+        session_id: Uuid,
+    ) -> Result<(), AppError> {
+        self.revoke_session_family_by_row_id(session_id, tenant_id, Some(user_id))
+            .await
     }
 }
 

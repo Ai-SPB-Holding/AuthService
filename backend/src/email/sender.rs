@@ -1,6 +1,7 @@
 use aexmail::{ExmailClient, SendMailRequest};
 
 use crate::config::AppConfig;
+use crate::email::templates::email_confirmation_html;
 use crate::services::errors::AppError;
 
 /// Thin wrapper over `aexmail` for transactional messages.
@@ -8,6 +9,7 @@ use crate::services::errors::AppError;
 pub struct ExmailMailer {
     client: ExmailClient,
     api_key: String,
+    code_ttl_minutes: u64,
     /// From address in config; Exmail may bind sender to the API key account.
     #[allow(dead_code)]
     from_addr: String,
@@ -20,6 +22,7 @@ impl ExmailMailer {
         Ok(Self {
             client,
             api_key: config.email.api_key_secret.clone(),
+            code_ttl_minutes: config.email.code_ttl_minutes,
             from_addr: config.email.from_address.clone(),
         })
     }
@@ -31,7 +34,7 @@ impl ExmailMailer {
                 "EMAIL__API_KEY_SECRET is not set".to_string(),
             ));
         }
-        let body = format!("Ваш код подтверждения: {code}\nКод действует 5 минут.");
+        let body = email_confirmation_html(code, self.code_ttl_minutes);
         let req = SendMailRequest {
             to: to.to_string(),
             subject: "Подтверждение email".to_string(),

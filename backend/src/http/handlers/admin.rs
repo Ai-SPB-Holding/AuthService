@@ -27,11 +27,20 @@ fn openid_configuration_url(issuer: &str) -> String {
 
 #[derive(Debug, Deserialize)]
 pub struct ListUsersQuery {
+    /// Substring match on email, or exact user UUID.
     pub q: Option<String>,
-    /// `created_at` | `email` | `registration_source`
+    /// `created_at` | `email` | `registration_source` | `tenant_id`
     pub sort: Option<String>,
     /// `asc` | `desc` (defaults: `desc` for `created_at`, `asc` for text columns)
     pub order: Option<String>,
+    /// Filter by tenant (global admins only; ignored / rejected for tenant-scoped admins if different).
+    pub tenant_id: Option<Uuid>,
+    pub is_active: Option<bool>,
+    pub is_locked: Option<bool>,
+    pub email_verified: Option<bool>,
+    pub totp_enabled: Option<bool>,
+    /// Exact or substring match on `registration_source`.
+    pub registration_source: Option<String>,
 }
 
 fn users_list_order_clause(
@@ -41,6 +50,7 @@ fn users_list_order_clause(
     let col = match sort {
         Some("email") => "email",
         Some("registration_source") => "registration_source",
+        Some("tenant_id") => "tenant_id",
         _ => "created_at",
     };
     let dir = match order {
@@ -134,7 +144,7 @@ pub struct GenerateClientIdResponse {
     pub client_id: String,
 }
 
-fn normalize_client_type(v: Option<&str>) -> Result<&'static str, AppError> {
+pub(crate) fn normalize_client_type(v: Option<&str>) -> Result<&'static str, AppError> {
     match v.unwrap_or("public").trim().to_ascii_lowercase().as_str() {
         "public" => Ok("public"),
         "confidential" => Ok("confidential"),
@@ -144,7 +154,7 @@ fn normalize_client_type(v: Option<&str>) -> Result<&'static str, AppError> {
     }
 }
 
-fn normalize_token_endpoint_auth_method(
+pub(crate) fn normalize_token_endpoint_auth_method(
     v: Option<&str>,
     client_type: &str,
 ) -> Result<String, AppError> {
@@ -176,7 +186,7 @@ fn normalize_token_endpoint_auth_method(
     Ok(out)
 }
 
-fn normalize_embedded_flow_mode(v: Option<&str>) -> Result<&'static str, AppError> {
+pub(crate) fn normalize_embedded_flow_mode(v: Option<&str>) -> Result<&'static str, AppError> {
     match v
         .unwrap_or("code_exchange")
         .trim()
@@ -232,7 +242,7 @@ fn validate_redirect_urls(uris: &[String]) -> Result<(), AppError> {
     Ok(())
 }
 
-fn merge_redirect_urls(req: &CreateClientRequest) -> Result<Vec<String>, AppError> {
+pub(crate) fn merge_redirect_urls(req: &CreateClientRequest) -> Result<Vec<String>, AppError> {
     let mut urls = Vec::new();
     if let Some(primary) = req
         .redirect_uri
@@ -261,7 +271,7 @@ fn merge_redirect_urls(req: &CreateClientRequest) -> Result<Vec<String>, AppErro
     Ok(urls)
 }
 
-fn normalized_client_schema(
+pub(crate) fn normalized_client_schema(
     allow_registration: bool,
     schema: Option<&Vec<UserSchemaField>>,
 ) -> Result<Vec<UserSchemaField>, AppError> {
@@ -341,12 +351,12 @@ fn generate_base62_client_id(len: usize) -> String {
         .collect()
 }
 
-fn normalize_mfa_policy(v: Option<&str>) -> Result<&'static str, AppError> {
+pub(crate) fn normalize_mfa_policy(v: Option<&str>) -> Result<&'static str, AppError> {
     parse_mfa_policy(v).map_err(AppError::Validation)
 }
 
 /// Validates optional `clients.access_ttl_seconds` / `refresh_ttl_seconds` against DB bounds and operator caps.
-fn validate_client_oauth_token_ttl(
+pub(crate) fn validate_client_oauth_token_ttl(
     access: Option<i32>,
     refresh: Option<i32>,
     max_access_cap: u64,
@@ -379,7 +389,7 @@ fn validate_client_oauth_token_ttl(
 }
 
 /// Validates entries for `clients.embedded_parent_origins` (exact origins or `https://*.host`).
-fn validate_embedded_parent_origins(origins: &[String]) -> Result<(), AppError> {
+pub(crate) fn validate_embedded_parent_origins(origins: &[String]) -> Result<(), AppError> {
     if origins.len() > 48 {
         return Err(AppError::Validation(
             "embedded_parent_origins: at most 48 entries".to_string(),
@@ -434,6 +444,489 @@ fn validate_embedded_parent_origins(origins: &[String]) -> Result<(), AppError> 
     Ok(())
 }
 
+/// Canonical form stored in DB and passed to embedded iframe (no trailing slash).
+pub(crate) fn canonicalize_embedded_parent_origins(origins: Vec<String>) -> Result<Vec<String>, AppError> {
+    validate_embedded_parent_origins(&origins)?;
+    Ok(origins
+        .into_iter()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .collect())
+}
+
+/// Normalized OAuth client fields ready for INSERT/UPDATE.
+pub(crate) struct NormalizedClientConfig {
+    pub client_type: String,
+    pub primary_redirect: String,
+    pub allowed_redirect: serde_json::Value,
+    pub scopes: String,
+    pub allow_registration: bool,
+    pub user_schema: Vec<UserSchemaField>,
+    pub mfa_policy: String,
+    pub allow_ctotp: bool,
+    pub emb_en: bool,
+    pub emb_origins_json: serde_json::Value,
+    pub emb_aud: Option<String>,
+    pub emb_v2: bool,
+    pub emb_theme: Option<serde_json::Value>,
+    pub token_method: String,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub require_pkce: bool,
+    pub pkce_methods: Vec<String>,
+    pub post_logout: serde_json::Value,
+    pub embedded_flow: String,
+    pub client_jwks_uri: Option<String>,
+    pub client_jwks: Option<serde_json::Value>,
+    pub default_max_age: Option<i32>,
+    pub use_v2_only: bool,
+    pub access_ttl_seconds: Option<i32>,
+    pub refresh_ttl_seconds: Option<i32>,
+}
+
+pub(crate) struct ExistingClientEmbedded {
+    pub embedded_login_enabled: bool,
+    pub embedded_token_audience: Option<String>,
+    pub embedded_parent_origins: Vec<String>,
+    pub embedded_protocol_v2: bool,
+    pub embedded_ui_theme: Option<serde_json::Value>,
+}
+
+pub(crate) fn normalize_client_config_for_create(
+    req: &CreateClientRequest,
+    max_access_cap: u64,
+    max_refresh_cap: u64,
+) -> Result<NormalizedClientConfig, AppError> {
+    let client_type = normalize_client_type(req.client_type.as_deref())?;
+    let allow_registration = req.allow_user_registration.unwrap_or(false);
+    let redirect_urls = merge_redirect_urls(req)?;
+    let primary_redirect = redirect_urls[0].clone();
+    let allowed_redirect: serde_json::Value =
+        serde_json::to_value(&redirect_urls).map_err(|e| AppError::Validation(e.to_string()))?;
+    let user_schema = normalized_client_schema(allow_registration, req.user_schema.as_ref())?;
+    let scopes = req
+        .scopes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openid profile email");
+    let mfa_policy = normalize_mfa_policy(req.mfa_policy.as_deref())?;
+    let allow_ctotp = req.allow_client_totp_enrollment.unwrap_or(true);
+    let emb_en = req.embedded_login_enabled.unwrap_or(false);
+    let emb_origins_vec = canonicalize_embedded_parent_origins(
+        req.embedded_parent_origins.clone().unwrap_or_default(),
+    )?;
+    let emb_origins_json =
+        serde_json::to_value(&emb_origins_vec).map_err(|e| AppError::Validation(e.to_string()))?;
+    let emb_aud = req
+        .embedded_token_audience
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let emb_v2 = req.embedded_protocol_v2.unwrap_or(false);
+    let emb_theme = crate::domain::embedded_ui_theme::validate_embedded_ui_theme(
+        req.embedded_ui_theme.as_ref(),
+    )
+    .map_err(AppError::Validation)?;
+    let token_method = normalize_token_endpoint_auth_method(
+        req.token_endpoint_auth_method.as_deref(),
+        client_type,
+    )?;
+    let grant_types = req.grant_types.clone().unwrap_or_else(|| {
+        vec![
+            "authorization_code".to_string(),
+            "refresh_token".to_string(),
+            "embedded_session".to_string(),
+        ]
+    });
+    let response_types = req
+        .response_types
+        .clone()
+        .unwrap_or_else(|| vec!["code".to_string()]);
+    let require_pkce = req.require_pkce.unwrap_or(true);
+    let pkce_methods = req
+        .pkce_methods
+        .clone()
+        .unwrap_or_else(|| vec!["S256".to_string()]);
+    let post_logout =
+        serde_json::to_value(req.post_logout_redirect_uris.clone().unwrap_or_default())
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+    let embedded_flow = normalize_embedded_flow_mode(req.embedded_flow_mode.as_deref())?;
+    let client_jwks_uri = req
+        .client_jwks_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let client_jwks = req.client_jwks.clone();
+    let default_max_age = req.default_max_age_seconds;
+    let use_v2_only = req.use_v2_endpoints_only.unwrap_or(false);
+
+    validate_client_oauth_token_ttl(
+        req.access_ttl_seconds,
+        req.refresh_ttl_seconds,
+        max_access_cap,
+        max_refresh_cap,
+    )?;
+
+    Ok(NormalizedClientConfig {
+        client_type: client_type.to_string(),
+        primary_redirect,
+        allowed_redirect,
+        scopes: scopes.to_string(),
+        allow_registration,
+        user_schema,
+        mfa_policy: mfa_policy.to_string(),
+        allow_ctotp,
+        emb_en,
+        emb_origins_json,
+        emb_aud,
+        emb_v2,
+        emb_theme,
+        token_method,
+        grant_types,
+        response_types,
+        require_pkce,
+        pkce_methods,
+        post_logout,
+        embedded_flow: embedded_flow.to_string(),
+        client_jwks_uri,
+        client_jwks,
+        default_max_age,
+        use_v2_only,
+        access_ttl_seconds: req.access_ttl_seconds,
+        refresh_ttl_seconds: req.refresh_ttl_seconds,
+    })
+}
+
+pub(crate) fn normalize_client_config_for_update(
+    req: &CreateClientRequest,
+    existing: &ExistingClientEmbedded,
+    max_access_cap: u64,
+    max_refresh_cap: u64,
+) -> Result<NormalizedClientConfig, AppError> {
+    let client_type = normalize_client_type(req.client_type.as_deref())?;
+    let allow_registration = req.allow_user_registration.unwrap_or(false);
+    let redirect_urls = merge_redirect_urls(req)?;
+    let primary_redirect = redirect_urls[0].clone();
+    let allowed_redirect: serde_json::Value =
+        serde_json::to_value(&redirect_urls).map_err(|e| AppError::Validation(e.to_string()))?;
+    let user_schema = normalized_client_schema(allow_registration, req.user_schema.as_ref())?;
+    let scopes = req
+        .scopes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("openid profile email");
+    let mfa_policy = normalize_mfa_policy(req.mfa_policy.as_deref())?;
+    let allow_ctotp = req.allow_client_totp_enrollment.unwrap_or(true);
+
+    let emb_en = req
+        .embedded_login_enabled
+        .unwrap_or(existing.embedded_login_enabled);
+    let emb_origins_vec = if let Some(ref v) = req.embedded_parent_origins {
+        canonicalize_embedded_parent_origins(v.clone())?
+    } else {
+        existing.embedded_parent_origins.clone()
+    };
+    let emb_origins_json =
+        serde_json::to_value(&emb_origins_vec).map_err(|e| AppError::Validation(e.to_string()))?;
+    let emb_aud = match &req.embedded_token_audience {
+        None => existing.embedded_token_audience.clone(),
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.trim().to_string()),
+    };
+    let emb_v2 = req
+        .embedded_protocol_v2
+        .unwrap_or(existing.embedded_protocol_v2);
+    let emb_theme = if req.embedded_ui_theme.is_some() {
+        crate::domain::embedded_ui_theme::validate_embedded_ui_theme(req.embedded_ui_theme.as_ref())
+            .map_err(AppError::Validation)?
+    } else {
+        existing.embedded_ui_theme.clone()
+    };
+
+    let token_method = normalize_token_endpoint_auth_method(
+        req.token_endpoint_auth_method.as_deref(),
+        &client_type,
+    )?;
+    let grant_types = req.grant_types.clone().unwrap_or_else(|| {
+        vec![
+            "authorization_code".to_string(),
+            "refresh_token".to_string(),
+            "embedded_session".to_string(),
+        ]
+    });
+    let response_types = req
+        .response_types
+        .clone()
+        .unwrap_or_else(|| vec!["code".to_string()]);
+    let require_pkce = req.require_pkce.unwrap_or(true);
+    let pkce_methods = req
+        .pkce_methods
+        .clone()
+        .unwrap_or_else(|| vec!["S256".to_string()]);
+    let post_logout =
+        serde_json::to_value(req.post_logout_redirect_uris.clone().unwrap_or_default())
+            .map_err(|e| AppError::Validation(e.to_string()))?;
+    let embedded_flow = normalize_embedded_flow_mode(req.embedded_flow_mode.as_deref())?;
+    let client_jwks_uri = req
+        .client_jwks_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let client_jwks = req.client_jwks.clone();
+    let default_max_age = req.default_max_age_seconds;
+    let use_v2_only = req.use_v2_endpoints_only.unwrap_or(false);
+
+    validate_client_oauth_token_ttl(
+        req.access_ttl_seconds,
+        req.refresh_ttl_seconds,
+        max_access_cap,
+        max_refresh_cap,
+    )?;
+
+    Ok(NormalizedClientConfig {
+        client_type: client_type.to_string(),
+        primary_redirect,
+        allowed_redirect,
+        scopes: scopes.to_string(),
+        allow_registration,
+        user_schema,
+        mfa_policy: mfa_policy.to_string(),
+        allow_ctotp,
+        emb_en,
+        emb_origins_json,
+        emb_aud,
+        emb_v2,
+        emb_theme,
+        token_method,
+        grant_types,
+        response_types,
+        require_pkce,
+        pkce_methods,
+        post_logout,
+        embedded_flow: embedded_flow.to_string(),
+        client_jwks_uri,
+        client_jwks,
+        default_max_age,
+        use_v2_only,
+        access_ttl_seconds: req.access_ttl_seconds,
+        refresh_ttl_seconds: req.refresh_ttl_seconds,
+    })
+}
+
+pub(crate) async fn insert_client_record(
+    pool: &PgPool,
+    id: Uuid,
+    tenant_id: Uuid,
+    client_id: &str,
+    client_secret_argon2: Option<&str>,
+    cfg: &NormalizedClientConfig,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO clients (id, tenant_id, client_id, client_secret_argon2, client_type, redirect_uri, scopes, allowed_redirect_uris, allow_user_registration, mfa_policy, allow_client_totp_enrollment, embedded_login_enabled, embedded_token_audience, embedded_parent_origins, embedded_protocol_v2, embedded_ui_theme, token_endpoint_auth_method, grant_types, response_types, require_pkce, pkce_methods, post_logout_redirect_uris, embedded_flow_mode, client_jwks_uri, client_jwks, default_max_age_seconds, use_v2_endpoints_only, access_ttl_seconds, refresh_ttl_seconds)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)",
+    )
+    .bind(id)
+    .bind(tenant_id)
+    .bind(client_id)
+    .bind(client_secret_argon2)
+    .bind(&cfg.client_type)
+    .bind(&cfg.primary_redirect)
+    .bind(&cfg.scopes)
+    .bind(&cfg.allowed_redirect)
+    .bind(cfg.allow_registration)
+    .bind(&cfg.mfa_policy)
+    .bind(cfg.allow_ctotp)
+    .bind(cfg.emb_en)
+    .bind(&cfg.emb_aud)
+    .bind(&cfg.emb_origins_json)
+    .bind(cfg.emb_v2)
+    .bind(&cfg.emb_theme)
+    .bind(&cfg.token_method)
+    .bind(&cfg.grant_types)
+    .bind(&cfg.response_types)
+    .bind(cfg.require_pkce)
+    .bind(&cfg.pkce_methods)
+    .bind(&cfg.post_logout)
+    .bind(&cfg.embedded_flow)
+    .bind(&cfg.client_jwks_uri)
+    .bind(&cfg.client_jwks)
+    .bind(cfg.default_max_age)
+    .bind(cfg.use_v2_only)
+    .bind(cfg.access_ttl_seconds)
+    .bind(cfg.refresh_ttl_seconds)
+    .execute(pool)
+    .await
+    .map_err(|e| {
+        tracing::error!(error = %e, "client insert; apply migration 0005 for client_secret_argon2");
+        AppError::Internal("client create failed (migrations applied?)".to_string())
+    })?;
+    crate::services::client_oauth::ensure_client_tenants_link(pool, id, tenant_id).await?;
+    Ok(())
+}
+
+pub(crate) async fn replace_user_schema(
+    pool: &PgPool,
+    client_row_id: Uuid,
+    schema: &[UserSchemaField],
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM client_user_schema WHERE client_id = $1")
+        .bind(client_row_id)
+        .execute(pool)
+        .await?;
+    for field in schema {
+        sqlx::query(
+            "INSERT INTO client_user_schema (id, client_id, field_name, field_type, is_auth, is_required)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(client_row_id)
+        .bind(&field.field_name)
+        .bind(&field.field_type)
+        .bind(field.is_auth)
+        .bind(field.is_required)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Full OAuth client row update from a normalized [`CreateClientRequest`] (admin + dev portal import).
+pub async fn apply_client_update_from_create_request(
+    pool: &sqlx::PgPool,
+    row_id: Uuid,
+    tenant_id: Uuid,
+    req: &CreateClientRequest,
+    max_access_ttl_seconds: u64,
+    max_refresh_ttl_seconds: u64,
+) -> Result<(), AppError> {
+    let client_id = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::Validation("client_id is required".to_string()))?;
+
+    let cur = sqlx::query(
+        "SELECT COALESCE(embedded_login_enabled, false) AS embedded_login_enabled, embedded_token_audience,
+                COALESCE(embedded_parent_origins, '[]'::jsonb) AS embedded_parent_origins,
+                COALESCE(embedded_protocol_v2, false) AS embedded_protocol_v2,
+                embedded_ui_theme
+         FROM clients WHERE id = $1 AND tenant_id = $2",
+    )
+    .bind(row_id)
+    .bind(tenant_id)
+    .fetch_one(pool)
+    .await?;
+    let cur_origins_val: serde_json::Value = cur
+        .try_get("embedded_parent_origins")
+        .unwrap_or_else(|_| serde_json::json!([]));
+    let cur_origins: Vec<String> = serde_json::from_value(cur_origins_val).unwrap_or_default();
+    let existing = ExistingClientEmbedded {
+        embedded_login_enabled: cur.try_get("embedded_login_enabled").unwrap_or(false),
+        embedded_token_audience: cur.try_get("embedded_token_audience").ok().flatten(),
+        embedded_parent_origins: cur_origins,
+        embedded_protocol_v2: cur.try_get("embedded_protocol_v2").unwrap_or(false),
+        embedded_ui_theme: cur.try_get("embedded_ui_theme").ok().flatten(),
+    };
+
+    let cfg = normalize_client_config_for_update(
+        req,
+        &existing,
+        max_access_ttl_seconds,
+        max_refresh_ttl_seconds,
+    )?;
+
+    let n = sqlx::query(
+        "UPDATE clients SET client_id = $2, client_type = $3, redirect_uri = $4, scopes = $5, allowed_redirect_uris = $6,
+            allow_user_registration = $7, mfa_policy = $8, allow_client_totp_enrollment = $9,
+            embedded_login_enabled = $11, embedded_token_audience = $12, embedded_parent_origins = $13,
+            embedded_protocol_v2 = $14, embedded_ui_theme = $15,
+            token_endpoint_auth_method = $16, grant_types = $17, response_types = $18,
+            require_pkce = $19, pkce_methods = $20, post_logout_redirect_uris = $21,
+            embedded_flow_mode = $22, client_jwks_uri = $23, client_jwks = $24,
+            default_max_age_seconds = $25, use_v2_endpoints_only = $26,
+            access_ttl_seconds = $27, refresh_ttl_seconds = $28
+         WHERE id = $1 AND tenant_id = $10",
+    )
+    .bind(row_id)
+    .bind(client_id)
+    .bind(&cfg.client_type)
+    .bind(&cfg.primary_redirect)
+    .bind(&cfg.scopes)
+    .bind(&cfg.allowed_redirect)
+    .bind(cfg.allow_registration)
+    .bind(&cfg.mfa_policy)
+    .bind(cfg.allow_ctotp)
+    .bind(tenant_id)
+    .bind(cfg.emb_en)
+    .bind(&cfg.emb_aud)
+    .bind(&cfg.emb_origins_json)
+    .bind(cfg.emb_v2)
+    .bind(&cfg.emb_theme)
+    .bind(&cfg.token_method)
+    .bind(&cfg.grant_types)
+    .bind(&cfg.response_types)
+    .bind(cfg.require_pkce)
+    .bind(&cfg.pkce_methods)
+    .bind(&cfg.post_logout)
+    .bind(&cfg.embedded_flow)
+    .bind(&cfg.client_jwks_uri)
+    .bind(&cfg.client_jwks)
+    .bind(cfg.default_max_age)
+    .bind(cfg.use_v2_only)
+    .bind(cfg.access_ttl_seconds)
+    .bind(cfg.refresh_ttl_seconds)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+
+    replace_user_schema(pool, row_id, &cfg.user_schema).await?;
+    Ok(())
+}
+
+pub fn export_entry_to_create_request(
+    entry: &super::admin_portal::ClientExportEntry,
+) -> CreateClientRequest {
+    CreateClientRequest {
+        tenant_id: entry.tenant_id,
+        client_id: Some(entry.client_id.clone()),
+        client_type: Some(entry.client_type.clone()),
+        redirect_uri: entry.redirect_urls.first().cloned(),
+        redirect_urls: Some(entry.redirect_urls.clone()),
+        scopes: Some(entry.scopes.clone()),
+        allowed_redirect_uris: Some(entry.redirect_urls.clone()),
+        allow_user_registration: Some(entry.allow_user_registration),
+        user_schema: Some(entry.user_schema.clone()),
+        mfa_policy: Some(entry.mfa_policy.clone()),
+        allow_client_totp_enrollment: Some(entry.allow_client_totp_enrollment),
+        embedded_login_enabled: Some(entry.embedded_login_enabled),
+        embedded_token_audience: entry.embedded_token_audience.clone(),
+        embedded_parent_origins: Some(entry.embedded_parent_origins.clone()),
+        embedded_protocol_v2: Some(entry.embedded_protocol_v2),
+        embedded_ui_theme: entry.embedded_ui_theme.clone(),
+        token_endpoint_auth_method: Some(entry.token_endpoint_auth_method.clone()),
+        grant_types: Some(entry.grant_types.clone()),
+        response_types: Some(entry.response_types.clone()),
+        require_pkce: Some(entry.require_pkce),
+        pkce_methods: Some(entry.pkce_methods.clone()),
+        post_logout_redirect_uris: Some(entry.post_logout_redirect_uris.clone()),
+        embedded_flow_mode: Some(entry.embedded_flow_mode.clone()),
+        client_jwks_uri: entry.client_jwks_uri.clone(),
+        client_jwks: entry.client_jwks.clone(),
+        default_max_age_seconds: entry.default_max_age_seconds,
+        use_v2_endpoints_only: Some(entry.use_v2_endpoints_only),
+        access_ttl_seconds: entry.access_ttl_seconds,
+        refresh_ttl_seconds: entry.refresh_ttl_seconds,
+    }
+}
+
 async fn generate_unique_client_id(pool: &PgPool) -> Result<String, AppError> {
     for _ in 0..20 {
         let candidate = generate_base62_client_id(10);
@@ -486,12 +979,12 @@ pub struct GenerateTenantIdResponse {
     pub tenant_id: Uuid,
 }
 
-fn actor_tenant(claims: &AccessClaims) -> Result<Uuid, AppError> {
+pub(crate) fn actor_tenant(claims: &AccessClaims) -> Result<Uuid, AppError> {
     Uuid::parse_str(&claims.tenant_id)
         .map_err(|_| AppError::Validation("invalid tenant in token".to_string()))
 }
 
-fn actor_user_id(claims: &AccessClaims) -> Option<Uuid> {
+pub(crate) fn actor_user_id(claims: &AccessClaims) -> Option<Uuid> {
     Uuid::parse_str(&claims.sub).ok()
 }
 
@@ -575,20 +1068,13 @@ pub async fn create_client(
         .map_err(|_| AppError::Validation("invalid tenant in token".to_string()))?;
     let global =
         crate::http::handlers::admin_scope::is_deployment_global_admin(&state.config, &claims);
-    let target_tenant = req.tenant_id.unwrap_or(actor_tenant);
-    if !global && target_tenant != actor_tenant {
-        return Err(AppError::Forbidden);
-    }
-    let tenant_id = target_tenant;
     let actor = Uuid::parse_str(&claims.sub).ok();
     let id = Uuid::new_v4();
-    let client_type = normalize_client_type(req.client_type.as_deref())?;
-    let allow_registration = req.allow_user_registration.unwrap_or(false);
-    let redirect_urls = merge_redirect_urls(&req)?;
-    let primary_redirect = redirect_urls[0].clone();
-    let allowed_redirect: serde_json::Value =
-        serde_json::to_value(&redirect_urls).map_err(|e| AppError::Validation(e.to_string()))?;
-    let user_schema = normalized_client_schema(allow_registration, req.user_schema.as_ref())?;
+    let cfg = normalize_client_config_for_create(
+        &req,
+        state.config.auth.max_client_access_ttl_seconds,
+        state.config.auth.max_client_refresh_ttl_seconds,
+    )?;
     let client_id = if let Some(cid) = req
         .client_id
         .as_deref()
@@ -604,7 +1090,19 @@ pub async fn create_client(
     } else {
         generate_unique_client_id(&state.pool).await?
     };
-    let client_secret_plain = if client_type == "confidential" {
+
+    let tenant_id = if let Some(tid) = req.tenant_id {
+        if !global && tid != actor_tenant {
+            return Err(AppError::Forbidden);
+        }
+        crate::services::tenant_user_admin::ensure_tenant_exists(&state.pool, tid).await?;
+        tid
+    } else if global {
+        crate::services::tenant_user_admin::create_tenant(&state.pool, &client_id, actor).await?
+    } else {
+        actor_tenant
+    };
+    let client_secret_plain = if cfg.client_type == "confidential" {
         Some(Uuid::new_v4().to_string() + &Uuid::new_v4().to_string())
     } else {
         None
@@ -614,125 +1112,17 @@ pub async fn create_client(
     } else {
         None
     };
-    let scopes = req
-        .scopes
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("openid profile email");
-    let mfa_policy = normalize_mfa_policy(req.mfa_policy.as_deref())?;
-    let allow_ctotp = req.allow_client_totp_enrollment.unwrap_or(true);
-    let emb_en = req.embedded_login_enabled.unwrap_or(false);
-    let emb_origins_vec = req.embedded_parent_origins.clone().unwrap_or_default();
-    validate_embedded_parent_origins(&emb_origins_vec)?;
-    let emb_origins_json =
-        serde_json::to_value(&emb_origins_vec).map_err(|e| AppError::Validation(e.to_string()))?;
-    let emb_aud = req
-        .embedded_token_audience
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let emb_v2 = req.embedded_protocol_v2.unwrap_or(false);
-    let emb_theme = crate::domain::embedded_ui_theme::validate_embedded_ui_theme(
-        req.embedded_ui_theme.as_ref(),
+
+    insert_client_record(
+        &state.pool,
+        id,
+        tenant_id,
+        &client_id,
+        client_secret_argon2.as_deref(),
+        &cfg,
     )
-    .map_err(AppError::Validation)?;
-    let token_method = normalize_token_endpoint_auth_method(
-        req.token_endpoint_auth_method.as_deref(),
-        client_type,
-    )?;
-    let grant_types = req.grant_types.clone().unwrap_or_else(|| {
-        vec![
-            "authorization_code".to_string(),
-            "refresh_token".to_string(),
-            "embedded_session".to_string(),
-        ]
-    });
-    let response_types = req
-        .response_types
-        .clone()
-        .unwrap_or_else(|| vec!["code".to_string()]);
-    let require_pkce = req.require_pkce.unwrap_or(true);
-    let pkce_methods = req
-        .pkce_methods
-        .clone()
-        .unwrap_or_else(|| vec!["S256".to_string()]);
-    let post_logout =
-        serde_json::to_value(req.post_logout_redirect_uris.clone().unwrap_or_default())
-            .map_err(|e| AppError::Validation(e.to_string()))?;
-    let embedded_flow = normalize_embedded_flow_mode(req.embedded_flow_mode.as_deref())?;
-    let client_jwks_uri = req
-        .client_jwks_uri
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let client_jwks = req.client_jwks.clone();
-    let default_max_age = req.default_max_age_seconds;
-    let use_v2_only = req.use_v2_endpoints_only.unwrap_or(false);
-
-    validate_client_oauth_token_ttl(
-        req.access_ttl_seconds,
-        req.refresh_ttl_seconds,
-        state.config.auth.max_client_access_ttl_seconds,
-        state.config.auth.max_client_refresh_ttl_seconds,
-    )?;
-
-    sqlx::query(
-        "INSERT INTO clients (id, tenant_id, client_id, client_secret_argon2, client_type, redirect_uri, scopes, allowed_redirect_uris, allow_user_registration, mfa_policy, allow_client_totp_enrollment, embedded_login_enabled, embedded_token_audience, embedded_parent_origins, embedded_protocol_v2, embedded_ui_theme, token_endpoint_auth_method, grant_types, response_types, require_pkce, pkce_methods, post_logout_redirect_uris, embedded_flow_mode, client_jwks_uri, client_jwks, default_max_age_seconds, use_v2_endpoints_only, access_ttl_seconds, refresh_ttl_seconds)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29)",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .bind(&client_id)
-    .bind(client_secret_argon2)
-    .bind(client_type)
-    .bind(&primary_redirect)
-    .bind(scopes)
-    .bind(allowed_redirect)
-    .bind(allow_registration)
-    .bind(mfa_policy)
-    .bind(allow_ctotp)
-    .bind(emb_en)
-    .bind(emb_aud)
-    .bind(emb_origins_json)
-    .bind(emb_v2)
-    .bind(emb_theme)
-    .bind(&token_method)
-    .bind(&grant_types)
-    .bind(&response_types)
-    .bind(require_pkce)
-    .bind(&pkce_methods)
-    .bind(post_logout)
-    .bind(embedded_flow)
-    .bind(client_jwks_uri)
-    .bind(client_jwks)
-    .bind(default_max_age)
-    .bind(use_v2_only)
-    .bind(req.access_ttl_seconds)
-    .bind(req.refresh_ttl_seconds)
-    .execute(&state.pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "client insert; apply migration 0005 for client_secret_argon2");
-        AppError::Internal("client create failed (migrations applied?)".to_string())
-    })?;
-
-    for field in &user_schema {
-        sqlx::query(
-            "INSERT INTO client_user_schema (id, client_id, field_name, field_type, is_auth, is_required)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(id)
-        .bind(&field.field_name)
-        .bind(&field.field_type)
-        .bind(field.is_auth)
-        .bind(field.is_required)
-        .execute(&state.pool)
-        .await?;
-    }
+    .await?;
+    replace_user_schema(&state.pool, id, &cfg.user_schema).await?;
 
     insert_audit_log(
         &state.pool,
@@ -740,7 +1130,7 @@ pub async fn create_client(
         actor,
         "client.create",
         Some(&id.to_string()),
-        Some(serde_json::json!({ "client_id": client_id, "client_type": client_type, "allow_registration": allow_registration })),
+        Some(serde_json::json!({ "client_id": client_id, "client_type": cfg.client_type, "allow_registration": cfg.allow_registration })),
     )
     .await;
 
@@ -749,11 +1139,12 @@ pub async fn create_client(
         "id": id,
         "ok": true,
         "client_id": client_id,
-        "client_type": client_type,
-        "allow_user_registration": allow_registration,
+        "tenant_id": tenant_id,
+        "client_type": cfg.client_type,
+        "allow_user_registration": cfg.allow_registration,
         "client_secret": client_secret_plain,
         "server_metadata_url": server_metadata_url,
-        "message": if client_type == "confidential" { "Store client_secret securely; it is not shown again." } else { "Public client created." }
+        "message": if cfg.client_type == "confidential" { "Store client_secret securely; it is not shown again." } else { "Public client created." }
     })))
 }
 
@@ -903,124 +1294,22 @@ pub async fn update_client(
         return Err(AppError::NotFound);
     };
     let actor = Uuid::parse_str(&claims.sub).ok();
-    let redirect_urls = merge_redirect_urls(&req)?;
-    let primary_redirect = redirect_urls[0].clone();
-    let allowed_redirect: serde_json::Value =
-        serde_json::to_value(&redirect_urls).map_err(|e| AppError::Validation(e.to_string()))?;
-    let allow_registration = req.allow_user_registration.unwrap_or(false);
-    let user_schema = normalized_client_schema(allow_registration, req.user_schema.as_ref())?;
     let client_id = req
         .client_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::Validation("client_id is required".to_string()))?;
-    let scopes = req
-        .scopes
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("openid profile email");
-    let mfa_policy = normalize_mfa_policy(req.mfa_policy.as_deref())?;
-    let allow_ctotp = req.allow_client_totp_enrollment.unwrap_or(true);
 
-    let cur = sqlx::query(
-        "SELECT COALESCE(embedded_login_enabled, false) AS embedded_login_enabled, embedded_token_audience,
-                COALESCE(embedded_parent_origins, '[]'::jsonb) AS embedded_parent_origins,
-                COALESCE(embedded_protocol_v2, false) AS embedded_protocol_v2,
-                embedded_ui_theme
-         FROM clients WHERE id = $1 AND tenant_id = $2",
-    )
-    .bind(id)
-    .bind(tenant_id)
-    .fetch_one(&state.pool)
-    .await?;
-    let cur_en: bool = cur.try_get("embedded_login_enabled").unwrap_or(false);
-    let cur_aud: Option<String> = cur.try_get("embedded_token_audience").ok().flatten();
-    let cur_origins_val: serde_json::Value = cur
-        .try_get("embedded_parent_origins")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let cur_origins: Vec<String> = serde_json::from_value(cur_origins_val).unwrap_or_default();
-    let cur_v2: bool = cur.try_get("embedded_protocol_v2").unwrap_or(false);
-    let cur_theme: Option<serde_json::Value> = cur.try_get("embedded_ui_theme").ok().flatten();
-
-    let emb_en = req.embedded_login_enabled.unwrap_or(cur_en);
-    let emb_origins_vec = if let Some(ref v) = req.embedded_parent_origins {
-        v.clone()
-    } else {
-        cur_origins
-    };
-    validate_embedded_parent_origins(&emb_origins_vec)?;
-    let emb_origins_json =
-        serde_json::to_value(&emb_origins_vec).map_err(|e| AppError::Validation(e.to_string()))?;
-    let emb_aud = match &req.embedded_token_audience {
-        None => cur_aud,
-        Some(s) if s.trim().is_empty() => None,
-        Some(s) => Some(s.trim().to_string()),
-    };
-
-    let emb_v2 = req.embedded_protocol_v2.unwrap_or(cur_v2);
-    let emb_theme = if req.embedded_ui_theme.is_some() {
-        crate::domain::embedded_ui_theme::validate_embedded_ui_theme(req.embedded_ui_theme.as_ref())
-            .map_err(AppError::Validation)?
-    } else {
-        cur_theme
-    };
-
-    validate_client_oauth_token_ttl(
-        req.access_ttl_seconds,
-        req.refresh_ttl_seconds,
+    apply_client_update_from_create_request(
+        &state.pool,
+        id,
+        tenant_id,
+        &req,
         state.config.auth.max_client_access_ttl_seconds,
         state.config.auth.max_client_refresh_ttl_seconds,
-    )?;
-
-    let n = sqlx::query(
-        "UPDATE clients SET client_id = $2, redirect_uri = $3, scopes = $4, allowed_redirect_uris = $5, allow_user_registration = $6, mfa_policy = $7, allow_client_totp_enrollment = $8,
-            embedded_login_enabled = $10, embedded_token_audience = $11, embedded_parent_origins = $12,
-            embedded_protocol_v2 = $13, embedded_ui_theme = $14, access_ttl_seconds = $15, refresh_ttl_seconds = $16
-         WHERE id = $1 AND tenant_id = $9",
     )
-    .bind(id)
-    .bind(client_id)
-    .bind(&primary_redirect)
-    .bind(scopes)
-    .bind(allowed_redirect)
-    .bind(allow_registration)
-    .bind(mfa_policy)
-    .bind(allow_ctotp)
-    .bind(tenant_id)
-    .bind(emb_en)
-    .bind(emb_aud)
-    .bind(emb_origins_json)
-    .bind(emb_v2)
-    .bind(emb_theme)
-    .bind(req.access_ttl_seconds)
-    .bind(req.refresh_ttl_seconds)
-    .execute(&state.pool)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(AppError::NotFound);
-    }
-
-    sqlx::query("DELETE FROM client_user_schema WHERE client_id = $1")
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
-    for field in &user_schema {
-        sqlx::query(
-            "INSERT INTO client_user_schema (id, client_id, field_name, field_type, is_auth, is_required)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(id)
-        .bind(&field.field_name)
-        .bind(&field.field_type)
-        .bind(field.is_auth)
-        .bind(field.is_required)
-        .execute(&state.pool)
-        .await?;
-    }
+    .await?;
 
     insert_audit_log(
         &state.pool,
@@ -1028,13 +1317,99 @@ pub async fn update_client(
         actor,
         "client.update",
         Some(&id.to_string()),
-        Some(
-            serde_json::json!({ "client_id": client_id, "allow_registration": allow_registration }),
-        ),
+        Some(serde_json::json!({ "client_id": client_id })),
     )
     .await;
 
     Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetClientTenantsRequest {
+    pub tenant_ids: Vec<Uuid>,
+}
+
+pub async fn list_client_tenants(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<AccessClaims>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let actor_tenant = Uuid::parse_str(&claims.tenant_id)
+        .map_err(|_| AppError::Validation("invalid tenant in token".to_string()))?;
+    let global =
+        crate::http::handlers::admin_scope::is_deployment_global_admin(&state.config, &claims);
+    let row = if global {
+        sqlx::query("SELECT id, tenant_id, client_id FROM clients WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.pool)
+            .await?
+    } else {
+        sqlx::query("SELECT id, tenant_id, client_id FROM clients WHERE id = $1 AND tenant_id = $2")
+            .bind(id)
+            .bind(actor_tenant)
+            .fetch_optional(&state.pool)
+            .await?
+    };
+    let Some(row) = row else {
+        return Err(AppError::NotFound);
+    };
+    let home: Uuid = row.get("tenant_id");
+    let mut tenant_ids =
+        crate::services::client_oauth::list_client_tenant_ids(&state.pool, id).await?;
+    if !tenant_ids.contains(&home) {
+        tenant_ids.insert(0, home);
+    }
+    Ok(Json(serde_json::json!({
+        "client_id": row.get::<String, _>("client_id"),
+        "home_tenant_id": home,
+        "tenant_ids": tenant_ids,
+    })))
+}
+
+pub async fn set_client_tenants(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<AccessClaims>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<SetClientTenantsRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let actor_tenant = Uuid::parse_str(&claims.tenant_id)
+        .map_err(|_| AppError::Validation("invalid tenant in token".to_string()))?;
+    let global =
+        crate::http::handlers::admin_scope::is_deployment_global_admin(&state.config, &claims);
+    if !global {
+        return Err(AppError::ForbiddenWithReason(
+            "only deployment global admin can attach extra tenants to a client".to_string(),
+        ));
+    }
+    let row = sqlx::query("SELECT id, tenant_id, client_id FROM clients WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let home: Uuid = row.get("tenant_id");
+    let _ = actor_tenant;
+    let tenant_ids = crate::services::client_oauth::set_client_tenants(
+        &state.pool,
+        id,
+        home,
+        &req.tenant_ids,
+    )
+    .await?;
+    let actor = Uuid::parse_str(&claims.sub).ok();
+    insert_audit_log(
+        &state.pool,
+        home,
+        actor,
+        "client.tenants_set",
+        Some(&id.to_string()),
+        Some(serde_json::json!({ "tenant_ids": tenant_ids })),
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "home_tenant_id": home,
+        "tenant_ids": tenant_ids,
+    })))
 }
 
 /// Rotate `client_secret` for a confidential OAuth client (plaintext returned once).
@@ -1835,6 +2210,12 @@ pub async fn get_rbac(
 }
 
 #[derive(Debug, serde::Serialize)]
+pub struct DashboardMinutePoint {
+    pub minute: chrono::DateTime<chrono::Utc>,
+    pub count: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub struct DashboardStats {
     pub user_count: i64,
     pub oauth_clients_count: i64,
@@ -1842,6 +2223,79 @@ pub struct DashboardStats {
     pub active_users_24h: i64,
     pub logins_last_hour: i64,
     pub auth_failures_last_hour: i64,
+    /// Successful password logins per minute for the last 60 minutes (oldest first).
+    pub login_activity: Vec<DashboardMinutePoint>,
+    /// Failed password logins per minute for the last 60 minutes (oldest first).
+    pub error_activity: Vec<DashboardMinutePoint>,
+}
+
+const PASSWORD_LOGIN_MINUTE_SERIES_TENANT: &str = r#"
+    WITH buckets AS (
+        SELECT generate_series(
+            date_trunc('minute', NOW() - INTERVAL '59 minutes'),
+            date_trunc('minute', NOW()),
+            INTERVAL '1 minute'
+        ) AS bucket
+    )
+    SELECT b.bucket AS minute, COALESCE(COUNT(e.id), 0)::bigint AS count
+    FROM buckets b
+    LEFT JOIN auth_events e
+        ON date_trunc('minute', e.created_at) = b.bucket
+        AND e.tenant_id = $1
+        AND e.success = $2
+        AND e.event_kind = 'password_login'
+    GROUP BY b.bucket
+    ORDER BY b.bucket
+"#;
+
+const PASSWORD_LOGIN_MINUTE_SERIES_GLOBAL: &str = r#"
+    WITH buckets AS (
+        SELECT generate_series(
+            date_trunc('minute', NOW() - INTERVAL '59 minutes'),
+            date_trunc('minute', NOW()),
+            INTERVAL '1 minute'
+        ) AS bucket
+    )
+    SELECT b.bucket AS minute, COALESCE(COUNT(e.id), 0)::bigint AS count
+    FROM buckets b
+    LEFT JOIN auth_events e
+        ON date_trunc('minute', e.created_at) = b.bucket
+        AND e.success = $1
+        AND e.event_kind = 'password_login'
+    GROUP BY b.bucket
+    ORDER BY b.bucket
+"#;
+
+async fn password_login_minute_series(
+    pool: &PgPool,
+    tenant_id: Option<Uuid>,
+    success: bool,
+) -> Result<Vec<DashboardMinutePoint>, AppError> {
+    use sqlx::Row;
+    let rows = if let Some(tid) = tenant_id {
+        sqlx::query(PASSWORD_LOGIN_MINUTE_SERIES_TENANT)
+            .bind(tid)
+            .bind(success)
+            .fetch_all(pool)
+            .await
+    } else {
+        sqlx::query(PASSWORD_LOGIN_MINUTE_SERIES_GLOBAL)
+            .bind(success)
+            .fetch_all(pool)
+            .await
+    };
+    match rows {
+        Ok(rows) => Ok(
+            rows.into_iter()
+                .map(|r| DashboardMinutePoint {
+                    minute: r.get("minute"),
+                    count: r.get("count"),
+                })
+                .collect(),
+        ),
+        Err(e) if is_missing_relation(&e) => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// PostgreSQL `42P01` = undefined_table.
@@ -1977,6 +2431,10 @@ pub async fn get_dashboard_stats(
         .await?
     };
 
+    let scope = if global { None } else { Some(tenant_id) };
+    let login_activity = password_login_minute_series(&state.pool, scope, true).await?;
+    let error_activity = password_login_minute_series(&state.pool, scope, false).await?;
+
     Ok(Json(DashboardStats {
         user_count,
         oauth_clients_count,
@@ -1984,6 +2442,8 @@ pub async fn get_dashboard_stats(
         active_users_24h,
         logins_last_hour,
         auth_failures_last_hour,
+        login_activity,
+        error_activity,
     }))
 }
 
@@ -2005,68 +2465,82 @@ pub async fn list_users(
     Extension(claims): Extension<AccessClaims>,
     Query(q): Query<ListUsersQuery>,
 ) -> Result<Json<Vec<UserRow>>, AppError> {
-    let tenant_id = Uuid::parse_str(&claims.tenant_id)
+    let actor_tenant_id = Uuid::parse_str(&claims.tenant_id)
         .map_err(|_| AppError::Validation("invalid tenant in token".to_string()))?;
     let global =
         crate::http::handlers::admin_scope::is_deployment_global_admin(&state.config, &claims);
 
-    let needle =
-        q.q.as_ref()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    let scope_tenant = if global {
+        q.tenant_id
+    } else {
+        if let Some(tid) = q.tenant_id {
+            if tid != actor_tenant_id {
+                return Err(AppError::Forbidden);
+            }
+        }
+        Some(actor_tenant_id)
+    };
+
+    let needle = q
+        .q
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let needle_as_uuid = needle.as_ref().and_then(|s| Uuid::parse_str(s).ok());
+    let source_needle = q
+        .registration_source
+        .as_ref()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let (ord_col, ord_dir) = users_list_order_clause(q.sort.as_deref(), q.order.as_deref());
 
-    let sql = if global {
-        if needle.is_some() {
-            format!(
-                "SELECT id, tenant_id, email, is_active, is_locked, email_verified, totp_enabled, \
-                 registration_source, created_at FROM users \
-                 WHERE email ILIKE $1 ORDER BY {ord_col} {ord_dir} LIMIT 500"
-            )
-        } else {
-            format!(
-                "SELECT id, tenant_id, email, is_active, is_locked, email_verified, totp_enabled, \
-                 registration_source, created_at FROM users \
-                 ORDER BY {ord_col} {ord_dir} LIMIT 500"
-            )
-        }
-    } else if needle.is_some() {
-        format!(
-            "SELECT id, tenant_id, email, is_active, is_locked, email_verified, totp_enabled, \
-             registration_source, created_at FROM users \
-             WHERE tenant_id = $1 AND email ILIKE $2 ORDER BY {ord_col} {ord_dir} LIMIT 500"
-        )
-    } else {
-        format!(
-            "SELECT id, tenant_id, email, is_active, is_locked, email_verified, totp_enabled, \
-             registration_source, created_at FROM users \
-             WHERE tenant_id = $1 ORDER BY {ord_col} {ord_dir} LIMIT 500"
-        )
-    };
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT id, tenant_id, email, is_active, is_locked, email_verified, totp_enabled, \
+         registration_source, created_at FROM users WHERE 1=1",
+    );
 
-    let rows = if global {
-        if let Some(needle) = needle {
-            let pattern = format!("%{needle}%");
-            sqlx::query(&sql)
-                .bind(pattern)
-                .fetch_all(&state.pool)
-                .await?
+    if let Some(tid) = scope_tenant {
+        qb.push(" AND tenant_id = ");
+        qb.push_bind(tid);
+    }
+    if let Some(ref n) = needle {
+        if let Some(uid) = needle_as_uuid {
+            qb.push(" AND (id = ");
+            qb.push_bind(uid);
+            qb.push(" OR email ILIKE ");
+            qb.push_bind(format!("%{n}%"));
+            qb.push(")");
         } else {
-            sqlx::query(&sql).fetch_all(&state.pool).await?
+            qb.push(" AND email ILIKE ");
+            qb.push_bind(format!("%{n}%"));
         }
-    } else if let Some(needle) = needle {
-        let pattern = format!("%{needle}%");
-        sqlx::query(&sql)
-            .bind(tenant_id)
-            .bind(pattern)
-            .fetch_all(&state.pool)
-            .await?
-    } else {
-        sqlx::query(&sql)
-            .bind(tenant_id)
-            .fetch_all(&state.pool)
-            .await?
-    };
+    }
+    if let Some(v) = q.is_active {
+        qb.push(" AND is_active = ");
+        qb.push_bind(v);
+    }
+    if let Some(v) = q.is_locked {
+        qb.push(" AND is_locked = ");
+        qb.push_bind(v);
+    }
+    if let Some(v) = q.email_verified {
+        qb.push(" AND email_verified = ");
+        qb.push_bind(v);
+    }
+    if let Some(v) = q.totp_enabled {
+        qb.push(" AND totp_enabled = ");
+        qb.push_bind(v);
+    }
+    if let Some(ref src) = source_needle {
+        qb.push(" AND registration_source ILIKE ");
+        qb.push_bind(format!("%{src}%"));
+    }
+
+    // Column/dir are from a fixed whitelist.
+    qb.push(format!(" ORDER BY {ord_col} {ord_dir} LIMIT 500"));
+
+    let rows = qb.build().fetch_all(&state.pool).await?;
 
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -2075,6 +2549,7 @@ pub async fn list_users(
 
     Ok(Json(out))
 }
+
 
 fn user_row_from_pg(row: &sqlx::postgres::PgRow) -> Result<UserRow, AppError> {
     Ok(UserRow {

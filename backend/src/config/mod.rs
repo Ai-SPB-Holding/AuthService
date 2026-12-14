@@ -18,6 +18,64 @@ pub struct AppConfig {
     pub email: EmailConfig,
     #[serde(default)]
     pub totp: TotpConfig,
+    #[serde(default)]
+    pub access_log: AccessLogConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+}
+
+/// HTTP access logging (file + optional DB aggregates) and trusted-proxy rules for client IP.
+#[derive(Clone, Debug, Deserialize)]
+pub struct AccessLogConfig {
+    /// Master switch for access middleware (structured line + DB bump). Default true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Directory for daily rolling `access` log files (`tracing-appender`).
+    /// Default: `var/log/authservice` (relative to the process working directory, e.g. `/app/var/log/authservice` in the official image).
+    /// Override with `ACCESS_LOG__DIR`, e.g. `/var/log/authservice` in production.
+    #[serde(default = "default_access_log_dir")]
+    pub dir: String,
+    /// Comma-separated URI path prefixes to skip access file line + DB stats (e.g. `/health,/metrics`).
+    #[serde(default = "default_access_log_skip_prefixes")]
+    pub skip_path_prefixes: String,
+    /// Comma-separated direct TCP peer IPs that may supply `X-Forwarded-For` / `X-Real-IP` (e.g. `127.0.0.1,::1`).
+    #[serde(default = "default_access_log_trusted_peers")]
+    pub trusted_proxy_peer_ips: String,
+    /// When `dir` is set, gzip completed daily files in the background (best-effort).
+    #[serde(default = "default_true")]
+    pub gzip_rotated_files: bool,
+    /// Delete rotated `.gz` (and stale raw) files older than this many days under `dir` (0 = disabled).
+    #[serde(default = "default_access_log_retention_days")]
+    pub retention_days: u32,
+}
+
+impl Default for AccessLogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_true(),
+            dir: default_access_log_dir(),
+            skip_path_prefixes: default_access_log_skip_prefixes(),
+            trusted_proxy_peer_ips: default_access_log_trusted_peers(),
+            gzip_rotated_files: default_true(),
+            retention_days: default_access_log_retention_days(),
+        }
+    }
+}
+
+impl AccessLogConfig {
+    pub fn skip_prefixes(&self) -> Vec<String> {
+        self.skip_path_prefixes
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn trusted_proxy_peers(&self) -> crate::middleware::trusted_proxy::TrustedProxyPeers {
+        crate::middleware::trusted_proxy::TrustedProxyPeers::parse_csv(
+            self.trusted_proxy_peer_ips.as_str(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,6 +183,12 @@ pub struct AuthConfig {
     /// Window seconds for [`AuthConfig::embedded_login_ip_max_attempts`].
     #[serde(default = "default_embedded_ip_window_secs")]
     pub embedded_login_ip_window_seconds: u64,
+    /// Default locale for embedded login (`en`, `ru`, `th`, `ar`, `zh`).
+    #[serde(default = "default_embedded_default_locale")]
+    pub embedded_default_locale: String,
+    /// Show language switcher on embedded login (can be overridden per client in `embedded_ui_theme`).
+    #[serde(default = "default_true")]
+    pub embedded_show_locale_switcher: bool,
     /// When `false` (default), embedded `/api/*` IP rate limits use the TCP client address only.
     /// Set `true` only behind a reverse proxy that **replaces** client `X-Forwarded-For` with the real hop
     /// (never forward untrusted XFF from browsers directly to this service).
@@ -143,6 +207,81 @@ pub struct AuthConfig {
     pub oauth_authorize_ip_max_attempts: u32,
     #[serde(default = "default_oauth_authorize_ip_window_secs")]
     pub oauth_authorize_ip_window_seconds: u64,
+    /// When true, mutating `/admin/*` (non-GET) requires `X-Step-Up-Token: Bearer <mfa-stepup JWT>`.
+    #[serde(default)]
+    pub admin_require_step_up_mfa: bool,
+    /// After this many failed logins per email, `POST /auth/login` requires `captcha_id` + `captcha_answer` (0 = off).
+    #[serde(default)]
+    pub login_captcha_after_failures: u32,
+    /// One-time password reset link TTL (seconds).
+    #[serde(default = "default_password_reset_ttl")]
+    pub password_reset_ttl_seconds: u64,
+    /// Enable developer portal API (`/dev-portal/*`) and admin key management.
+    #[serde(default)]
+    pub dev_portal_enabled: bool,
+    /// Expected `Host` header for dev portal API (e.g. `dauth.ai-spbholding.ru` or `localhost`).
+    #[serde(default)]
+    pub dev_portal_host: String,
+    /// Public URL shown in admin UI for dev portal links (e.g. `http://localhost:5175`).
+    #[serde(default)]
+    pub dev_portal_public_base_url: Option<String>,
+    /// JWT `aud` for dev portal session tokens.
+    #[serde(default = "default_dev_portal_audience")]
+    pub dev_portal_audience: String,
+    /// Dev portal session JWT TTL (seconds).
+    #[serde(default = "default_dev_portal_session_ttl")]
+    pub dev_portal_session_ttl_seconds: u64,
+    /// Max `POST /dev-portal/session` attempts per IP per window (0 = disable).
+    #[serde(default = "default_dev_portal_session_ip_limit")]
+    pub dev_portal_session_ip_max_attempts: u32,
+    #[serde(default = "default_dev_portal_session_ip_window_secs")]
+    pub dev_portal_session_ip_window_seconds: u64,
+    /// Enable tenant manager panel API (`/api/tenant-manager/v1/*`).
+    #[serde(default = "default_true")]
+    pub tenant_manager_enabled: bool,
+    /// Public URL for tenant manager panel (e.g. `https://auth.example/tenant-manager/`).
+    #[serde(default)]
+    pub tenant_manager_public_base_url: Option<String>,
+    /// JWT `aud` for tenant manager panel sessions.
+    #[serde(default = "default_tenant_manager_api_audience")]
+    pub tenant_manager_api_audience: String,
+    /// User invitation link TTL (seconds).
+    #[serde(default = "default_user_invite_ttl")]
+    pub user_invite_ttl_seconds: u64,
+}
+
+impl AuthConfig {
+    pub fn dev_portal_base_url(&self) -> Option<String> {
+        if let Some(url) = self
+            .dev_portal_public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url.trim_end_matches('/').to_string());
+        }
+        let host = self.dev_portal_host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower.starts_with("127.0.0.1") {
+            return Some(format!("http://{host}:5175"));
+        }
+        Some(format!("https://{host}"))
+    }
+
+    pub fn tenant_manager_base_url(&self) -> Option<String> {
+        if let Some(url) = self
+            .tenant_manager_public_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("{}/", url.trim_end_matches('/')));
+        }
+        Some("/tenant-manager/".to_string())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -255,7 +394,128 @@ impl std::fmt::Debug for AppConfig {
             .field("metrics", &self.metrics)
             .field("email", &"<redacted>")
             .field("totp", &"<redacted>")
+            .field("access_log", &self.access_log)
+            .field("security", &self.security)
             .finish()
+    }
+}
+
+/// Anti-DDoS / anti-bruteforce (`SECURITY__*`).
+#[derive(Clone, Debug, Deserialize)]
+pub struct SecurityConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_security_block_threshold")]
+    pub block_threshold: i32,
+    #[serde(default = "default_security_block_ttl_hours")]
+    pub block_ttl_hours: u64,
+    #[serde(default = "default_security_redis_ttl_secs")]
+    pub redis_ttl_secs: u32,
+    #[serde(default)]
+    pub fail_closed_on_redis_error: bool,
+    #[serde(default = "default_security_skip_prefixes")]
+    pub skip_path_prefixes: String,
+    #[serde(default = "default_security_sensitive_paths")]
+    pub sensitive_path_prefixes: String,
+    #[serde(default = "default_security_scanner_ua")]
+    pub scanner_user_agent_patterns: String,
+    #[serde(default = "default_security_rpm_tier1")]
+    pub requests_per_minute_tier1: u64,
+    #[serde(default = "default_security_rpm_tier2")]
+    pub requests_per_minute_tier2: u64,
+    #[serde(default = "default_security_rpm_tier3")]
+    pub requests_per_minute_tier3: u64,
+    #[serde(default = "default_security_score_rpm1")]
+    pub score_requests_tier1: i32,
+    #[serde(default = "default_security_score_rpm2")]
+    pub score_requests_tier2: i32,
+    #[serde(default = "default_security_score_rpm3")]
+    pub score_requests_tier3: i32,
+    #[serde(default = "default_security_login_t1")]
+    pub login_failures_tier1: u64,
+    #[serde(default = "default_security_login_t2")]
+    pub login_failures_tier2: u64,
+    #[serde(default = "default_security_login_t3")]
+    pub login_failures_tier3: u64,
+    #[serde(default = "default_security_score_lf1")]
+    pub score_login_failures_tier1: i32,
+    #[serde(default = "default_security_score_lf2")]
+    pub score_login_failures_tier2: i32,
+    #[serde(default = "default_security_score_lf3")]
+    pub score_login_failures_tier3: i32,
+    #[serde(default = "default_security_user_enum_threshold")]
+    pub user_enum_threshold: u64,
+    #[serde(default = "default_security_user_enum_window")]
+    pub user_enum_window_secs: u32,
+    #[serde(default = "default_security_score_user_enum")]
+    pub score_user_enumeration: i32,
+    #[serde(default = "default_security_score_sensitive")]
+    pub score_sensitive_endpoint: i32,
+    #[serde(default = "default_security_score_empty_ua")]
+    pub score_empty_user_agent: i32,
+    #[serde(default = "default_security_score_scanner_ua")]
+    pub score_scanner_user_agent: i32,
+    #[serde(default = "default_security_expire_interval")]
+    pub expire_task_interval_secs: u64,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            block_threshold: default_security_block_threshold(),
+            block_ttl_hours: default_security_block_ttl_hours(),
+            redis_ttl_secs: default_security_redis_ttl_secs(),
+            fail_closed_on_redis_error: false,
+            skip_path_prefixes: default_security_skip_prefixes(),
+            sensitive_path_prefixes: default_security_sensitive_paths(),
+            scanner_user_agent_patterns: default_security_scanner_ua(),
+            requests_per_minute_tier1: default_security_rpm_tier1(),
+            requests_per_minute_tier2: default_security_rpm_tier2(),
+            requests_per_minute_tier3: default_security_rpm_tier3(),
+            score_requests_tier1: default_security_score_rpm1(),
+            score_requests_tier2: default_security_score_rpm2(),
+            score_requests_tier3: default_security_score_rpm3(),
+            login_failures_tier1: default_security_login_t1(),
+            login_failures_tier2: default_security_login_t2(),
+            login_failures_tier3: default_security_login_t3(),
+            score_login_failures_tier1: default_security_score_lf1(),
+            score_login_failures_tier2: default_security_score_lf2(),
+            score_login_failures_tier3: default_security_score_lf3(),
+            user_enum_threshold: default_security_user_enum_threshold(),
+            user_enum_window_secs: default_security_user_enum_window(),
+            score_user_enumeration: default_security_score_user_enum(),
+            score_sensitive_endpoint: default_security_score_sensitive(),
+            score_empty_user_agent: default_security_score_empty_ua(),
+            score_scanner_user_agent: default_security_score_scanner_ua(),
+            expire_task_interval_secs: default_security_expire_interval(),
+        }
+    }
+}
+
+impl SecurityConfig {
+    pub fn skip_prefixes(&self) -> Vec<String> {
+        self.skip_path_prefixes
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn sensitive_path_prefixes(&self) -> Vec<String> {
+        self.sensitive_path_prefixes
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn scanner_user_agent_patterns(&self) -> Vec<String> {
+        self.scanner_user_agent_patterns
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
     }
 }
 
@@ -313,6 +573,26 @@ impl AppConfig {
             .trim_start()
             .to_ascii_lowercase()
             .starts_with("https://")
+    }
+
+    /// `(secure, same_site, partitioned)` for `embedded_csrf` Set-Cookie.
+    ///
+    /// HTTPS issuers use `None` + `Secure` + `Partitioned` (cross-site iframe).
+    /// Loopback HTTP (`http://localhost` / `127.0.0.1`) uses the same so Safari/Chrome
+    /// send the cookie inside embedded iframes; browsers treat localhost as a secure context.
+    pub fn embedded_csrf_cookie_attrs(&self) -> (bool, &'static str, bool) {
+        let issuer = self.server.issuer.trim();
+        let lower = issuer.to_ascii_lowercase();
+        if lower.starts_with("https://") {
+            return (true, "None", true);
+        }
+        if lower.starts_with("http://localhost")
+            || lower.starts_with("http://127.0.0.1")
+            || lower.starts_with("http://[::1]")
+        {
+            return (true, "None", true);
+        }
+        (false, "Lax", false)
     }
 }
 
@@ -408,6 +688,10 @@ fn default_embedded_ip_window_secs() -> u64 {
     300
 }
 
+fn default_embedded_default_locale() -> String {
+    "en".to_string()
+}
+
 fn default_oauth_token_ip_limit() -> u32 {
     120
 }
@@ -422,4 +706,125 @@ fn default_oauth_authorize_ip_limit() -> u32 {
 
 fn default_oauth_authorize_ip_window_secs() -> u64 {
     60
+}
+
+fn default_password_reset_ttl() -> u64 {
+    900
+}
+
+fn default_dev_portal_audience() -> String {
+    "auth-dev-portal".to_string()
+}
+
+fn default_dev_portal_session_ttl() -> u64 {
+    28_800
+}
+
+fn default_dev_portal_session_ip_limit() -> u32 {
+    30
+}
+
+fn default_dev_portal_session_ip_window_secs() -> u64 {
+    300
+}
+
+fn default_tenant_manager_api_audience() -> String {
+    "tenant-manager-api".to_string()
+}
+
+fn default_user_invite_ttl() -> u64 {
+    604_800
+}
+
+fn default_access_log_skip_prefixes() -> String {
+    "/health,/metrics".to_string()
+}
+
+fn default_access_log_dir() -> String {
+    "var/log/authservice".to_string()
+}
+
+fn default_access_log_trusted_peers() -> String {
+    "127.0.0.1,::1".to_string()
+}
+
+fn default_access_log_retention_days() -> u32 {
+    14
+}
+
+fn default_security_block_threshold() -> i32 {
+    100
+}
+fn default_security_block_ttl_hours() -> u64 {
+    24
+}
+fn default_security_redis_ttl_secs() -> u32 {
+    1800
+}
+fn default_security_skip_prefixes() -> String {
+    "/health,/metrics".to_string()
+}
+fn default_security_sensitive_paths() -> String {
+    "/auth/login,/auth/refresh,/auth/register,/auth/password-reset,/token,/oauth2/token,/api/login"
+        .to_string()
+}
+fn default_security_scanner_ua() -> String {
+    "curl,python-requests,masscan,sqlmap,nmap".to_string()
+}
+fn default_security_rpm_tier1() -> u64 {
+    100
+}
+fn default_security_rpm_tier2() -> u64 {
+    500
+}
+fn default_security_rpm_tier3() -> u64 {
+    1000
+}
+fn default_security_score_rpm1() -> i32 {
+    10
+}
+fn default_security_score_rpm2() -> i32 {
+    50
+}
+fn default_security_score_rpm3() -> i32 {
+    100
+}
+fn default_security_login_t1() -> u64 {
+    5
+}
+fn default_security_login_t2() -> u64 {
+    10
+}
+fn default_security_login_t3() -> u64 {
+    20
+}
+fn default_security_score_lf1() -> i32 {
+    20
+}
+fn default_security_score_lf2() -> i32 {
+    50
+}
+fn default_security_score_lf3() -> i32 {
+    100
+}
+fn default_security_user_enum_threshold() -> u64 {
+    10
+}
+fn default_security_user_enum_window() -> u32 {
+    600
+}
+fn default_security_score_user_enum() -> i32 {
+    50
+}
+fn default_security_score_sensitive() -> i32 {
+    30
+}
+fn default_security_score_empty_ua() -> i32 {
+    20
+}
+fn default_security_score_scanner_ua() -> i32 {
+    50
+}
+fn default_security_expire_interval() -> u64 {
+    300
 }

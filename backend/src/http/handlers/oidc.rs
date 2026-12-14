@@ -52,6 +52,22 @@ pub struct AuthorizeQuery {
     pub code_challenge: Option<String>,
     pub code_challenge_method: Option<String>,
     pub nonce: Option<String>,
+    /// OIDC `prompt` — `login` forces hosted login even when `idp_session` exists.
+    pub prompt: Option<String>,
+}
+
+pub fn authorize_requires_login(jar: &CookieJar, prompt: Option<&str>) -> bool {
+    if jar.get(IDP_SESSION_COOKIE).is_none() {
+        return true;
+    }
+    prompt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| {
+            p.split_whitespace()
+                .any(|t| t.eq_ignore_ascii_case("login"))
+        })
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Deserialize)]
@@ -134,7 +150,7 @@ pub fn openid_configuration_document(config: &AppConfig) -> serde_json::Value {
         "scopes_supported": ["openid", "profile", "email", "read", "write"],
         "grant_types_supported": grants,
         "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post", "none"],
-        "code_challenge_methods_supported": ["S256", "none"],
+        "code_challenge_methods_supported": ["S256"],
         "id_token_signing_alg_values_supported": ["RS256"],
         "oauth2_authorization_endpoint": format!("{iss}/oauth2/authorize"),
         "oauth2_token_endpoint": format!("{iss}/oauth2/token"),
@@ -191,7 +207,7 @@ pub async fn authorize(
     }
 
     if let Some(login) = &state.config.oidc.login_url
-        && jar.get(IDP_SESSION_COOKIE).is_none()
+        && authorize_requires_login(&jar, q.prompt.as_deref())
     {
         let current = build_authorize_url(&state, &q);
         let to = format!(
@@ -213,22 +229,15 @@ pub async fn authorize(
     let user_sub = Uuid::parse_str(&sess.sub).map_err(|_| AppError::Unauthorized)?;
     let tenant_id_sess = Uuid::parse_str(&sess.tenant_id).map_err(|_| AppError::Unauthorized)?;
 
-    let client_row = sqlx::query(
-        "SELECT id, tenant_id, allowed_redirect_uris, scopes, COALESCE(mfa_policy, 'off') AS mfa_policy,
-                client_type, COALESCE(require_pkce, true) AS require_pkce, pkce_methods
-         FROM clients WHERE client_id = $1 AND tenant_id = $2",
+    let client_row = client_oauth::resolve_client_for_tenant(
+        &state.pool,
+        &q.client_id,
+        tenant_id_sess,
     )
-    .bind(&q.client_id)
-    .bind(tenant_id_sess)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| AppError::Validation("unknown client_id".to_string()))?;
+    .await?;
 
     let oauth_client_row_id: Uuid = client_row.get("id");
-    let tenant_id: Uuid = client_row.get("tenant_id");
-    if tenant_id != tenant_id_sess {
-        return Err(AppError::Forbidden);
-    }
+    let tenant_id = tenant_id_sess;
 
     client_oauth::authorize_pkce_ok(
         &client_row,
@@ -247,7 +256,9 @@ pub async fn authorize(
     }
 
     if state.config.oidc.client_mfa_enforce {
-        let mfa_policy: String = client_row.get("mfa_policy");
+        let mfa_policy: String = client_row
+            .try_get("mfa_policy")
+            .unwrap_or_else(|_| "off".to_string());
         if mfa_policy == "required" {
             let ok = state
                 .totp
@@ -314,6 +325,9 @@ fn build_authorize_url(state: &AppState, q: &AuthorizeQuery) -> String {
     );
     if let Some(ref sc) = q.scope {
         let _ = write!(&mut s, "&scope={}", urlencoding::encode(sc));
+    }
+    if let Some(ref st) = q.state {
+        let _ = write!(&mut s, "&state={}", urlencoding::encode(st));
     }
     if let Some(ref n) = q.nonce {
         let _ = write!(&mut s, "&nonce={}", urlencoding::encode(n));
@@ -410,15 +424,15 @@ pub async fn token(
                     "token_type": token_type,
                     "expires_in": expires_in,
                 }),
-                crate::services::auth_service::LoginResult::ClientTotpEnrollEmailRequired {
-                    client_totp_enroll_email_required,
-                    email_verification_token,
+                crate::services::auth_service::LoginResult::ClientTotpEnrollmentRequired {
+                    client_totp_enrollment_required,
+                    enrollment_token,
                     token_type,
                     expires_in,
                     oauth_client_id,
                 } => serde_json::json!({
-                    "client_totp_enroll_email_required": client_totp_enroll_email_required,
-                    "email_verification_token": email_verification_token,
+                    "client_totp_enrollment_required": client_totp_enrollment_required,
+                    "enrollment_token": enrollment_token,
                     "token_type": token_type,
                     "expires_in": expires_in,
                     "oauth_client_id": oauth_client_id,

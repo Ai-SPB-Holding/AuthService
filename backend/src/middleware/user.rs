@@ -43,8 +43,8 @@ pub async fn require_bearer_user_or_totp_enroll(
             .insert(BearerPrincipal::TotpEnroll(c));
         return Ok(next.run(request).await);
     }
-    let claims = state.auth.jwt.verify_access_any_audience(token)?;
-    state.auth.ensure_access_session_active(&claims).await?;
+    let admin_aud = state.config.auth.admin_api_audience.as_str();
+    let claims = state.auth.verify_access_for_user_routes(token, admin_aud).await?;
     request
         .extensions_mut()
         .insert(BearerPrincipal::Access(claims));
@@ -70,8 +70,8 @@ pub async fn require_bearer_user(
         return Err(AppError::Unauthorized);
     }
 
-    let claims = state.auth.jwt.verify_access_any_audience(token)?;
-    state.auth.ensure_access_session_active(&claims).await?;
+    let admin_aud = state.config.auth.admin_api_audience.as_str();
+    let claims = state.auth.verify_access_for_user_routes(token, admin_aud).await?;
     request.extensions_mut().insert(claims);
     Ok(next.run(request).await)
 }

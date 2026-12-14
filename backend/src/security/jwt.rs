@@ -23,6 +23,8 @@ pub const AUD_MFA_STEPUP: &str = "mfa-stepup";
 /// Short-lived token for `POST /2fa/setup` + `/2fa/verify` when admin must enroll TOTP under `AUTH__REQUIRE_LOGIN_2FA`.
 pub const AUD_TOTP_ENROLL: &str = "totp-enroll";
 pub const AUD_IDP_SESSION: &str = "idp-session";
+/// Dev portal session (`/dev-portal/*`); `sub` is `client_dev_portal_keys.id`.
+pub const AUD_DEV_PORTAL: &str = "auth-dev-portal";
 
 fn default_email_verified() -> bool {
     false
@@ -37,6 +39,8 @@ pub struct AccessClaims {
     pub exp: usize,
     #[serde(default)]
     pub iat: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<usize>,
     pub iss: String,
     pub aud: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +159,22 @@ pub struct ClientTotpEnrollAfterEmailClaims {
     pub public_oauth_client_id: String,
 }
 
+/// Dev portal bearer; `sub` = dev portal key row id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevPortalClaims {
+    pub sub: String,
+    pub jti: String,
+    pub exp: usize,
+    pub iat: usize,
+    pub iss: String,
+    pub aud: String,
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_row_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdpSessionClaims {
     pub sub: String,
@@ -182,6 +202,19 @@ pub struct JwtService {
 }
 
 impl JwtService {
+    fn access_validation(&self, validate_aud: bool, audiences: &[&str]) -> Validation {
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.validate_nbf = true;
+        validation.leeway = 5;
+        if validate_aud && !audiences.is_empty() {
+            validation.set_audience(audiences);
+        } else {
+            validation.validate_aud = false;
+        }
+        validation
+    }
+
     fn decode_rsa<T: for<'de> serde::Deserialize<'de>>(
         &self,
         token: &str,
@@ -355,6 +388,7 @@ impl JwtService {
             jti: Some(jti),
             exp: (now + Duration::seconds(ttl)).timestamp() as usize,
             iat: Some(iat),
+            nbf: Some(iat.saturating_sub(5)),
             iss: self.issuer.clone(),
             aud: audience.to_string(),
             scope,
@@ -444,11 +478,49 @@ impl JwtService {
             .map_err(|e| AppError::Internal(format!("failed to sign id_token: {e}")))
     }
 
-    pub fn verify(&self, token: &str, audience: &str) -> Result<AccessClaims, AppError> {
+    pub fn mint_dev_portal_token(
+        &self,
+        key_id: Uuid,
+        tenant_id: Uuid,
+        audience: &str,
+        client_row_id: Option<Uuid>,
+        public_client_id: Option<&str>,
+        ttl_seconds: u64,
+    ) -> Result<String, AppError> {
+        let now = Utc::now();
+        let iat = now.timestamp() as usize;
+        let claims = DevPortalClaims {
+            sub: key_id.to_string(),
+            jti: Uuid::new_v4().to_string(),
+            exp: (now + Duration::seconds(ttl_seconds as i64)).timestamp() as usize,
+            iat,
+            iss: self.issuer.clone(),
+            aud: audience.to_string(),
+            tenant_id: tenant_id.to_string(),
+            client_row_id: client_row_id.map(|u| u.to_string()),
+            client_id: public_client_id.map(str::to_string),
+        };
+        let mut header = Header::new(Algorithm::RS256);
+        header.kid = Some(self.active_kid.clone());
+        encode(&header, &claims, &self.encoding_key)
+            .map_err(|e| AppError::Internal(format!("failed to sign dev portal token: {e}")))
+    }
+
+    pub fn verify_dev_portal(&self, token: &str, audience: &str) -> Result<DevPortalClaims, AppError> {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.set_audience(&[audience]);
         validation.set_issuer(&[self.issuer.as_str()]);
+        let token_data = decode::<DevPortalClaims>(
+            token,
+            &self.decoding_keys[0],
+            &validation,
+        )
+        .map_err(|_| AppError::Unauthorized)?;
+        Ok(token_data.claims)
+    }
 
+    pub fn verify(&self, token: &str, audience: &str) -> Result<AccessClaims, AppError> {
+        let validation = self.access_validation(true, &[audience]);
         self.decode_rsa(token, &validation)
     }
 
@@ -460,10 +532,7 @@ impl JwtService {
         if audiences.is_empty() {
             return Err(AppError::Unauthorized);
         }
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_audience(audiences);
-        validation.set_issuer(&[self.issuer.as_str()]);
-
+        let validation = self.access_validation(true, audiences);
         self.decode_rsa(token, &validation)
     }
 
@@ -490,10 +559,7 @@ impl JwtService {
     }
 
     pub fn verify_access_any_audience(&self, token: &str) -> Result<AccessClaims, AppError> {
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.validate_aud = false;
-        validation.set_issuer(&[self.issuer.as_str()]);
-
+        let validation = self.access_validation(false, &[]);
         self.decode_rsa(token, &validation)
     }
 

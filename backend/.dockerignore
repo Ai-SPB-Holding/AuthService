@@ -1,0 +1,9 @@
+# Build context hygiene for backend/Dockerfile and backend/Dockerfile.dev
+target
+target-*
+var
+.env
+.env.*
+*.pem
+.DS_Store
+tests

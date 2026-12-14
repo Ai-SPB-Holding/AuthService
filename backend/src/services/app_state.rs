@@ -9,8 +9,9 @@ use crate::{
     config::AppConfig, email::ExmailMailer, oidc::proxy::OidcProxy,
     repositories::email_verification_repository::EmailVerificationRepository,
     repositories::user_repository::PostgresUserRepository, security::crypto::TotpEncryption,
-    security::jwt::JwtService, services::auth_service::AuthService,
+    security::jwt::JwtService,     services::auth_service::AuthService,
     services::email_verification_service::EmailVerificationService, services::errors::AppError,
+    services::ip_traffic::IpTrafficService, services::security::SecurityService,
     services::totp_service::TotpService,
 };
 
@@ -24,6 +25,8 @@ pub struct AppState {
     pub totp: Arc<TotpService>,
     pub ev: Arc<EmailVerificationService>,
     pub totp_enc: Arc<TotpEncryption>,
+    pub ip_traffic: Arc<IpTrafficService>,
+    pub security: Arc<SecurityService>,
 }
 
 impl AppState {
@@ -88,17 +91,29 @@ impl AppState {
             require_login_2fa,
             max_client_access_ttl_seconds,
             max_client_refresh_ttl_seconds,
+            password_reset_ttl_seconds: config.auth.password_reset_ttl_seconds,
+            login_captcha_after_failures: config.auth.login_captcha_after_failures,
         });
+
+        let ip_traffic = Arc::new(IpTrafficService::new(pool.clone()));
+        let security = Arc::new(SecurityService::new(
+            &config,
+            pool.clone(),
+            auth.redis.clone(),
+        ));
+        security.clone().spawn_expire_task();
 
         Ok(Self {
             config,
             pool,
             user_repo,
             auth,
-            oidc_proxy: OidcProxy::new(),
+            oidc_proxy: OidcProxy::new(Arc::clone(&ip_traffic)),
             totp,
             ev,
             totp_enc,
+            ip_traffic,
+            security,
         })
     }
 

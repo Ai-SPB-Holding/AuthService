@@ -11,9 +11,11 @@ WHERE c.tenant_id = ac.tenant_id
   AND ac.client_row_id IS NULL;
 DELETE FROM auth.auth_codes WHERE client_row_id IS NULL;
 ALTER TABLE auth.auth_codes ALTER COLUMN client_row_id SET NOT NULL;
+ALTER TABLE auth.auth_codes DROP CONSTRAINT IF EXISTS auth_codes_client_row_id_fkey;
 ALTER TABLE auth.auth_codes
     ADD CONSTRAINT auth_codes_client_row_id_fkey FOREIGN KEY (client_row_id) REFERENCES auth.clients (id) ON DELETE CASCADE;
 
+ALTER TABLE auth.auth_codes DROP CONSTRAINT IF EXISTS auth_codes_user_id_fkey;
 ALTER TABLE auth.auth_codes ADD CONSTRAINT auth_codes_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE CASCADE;
 
 -- refresh_tokens: OAuth client row + user FK; session columns
@@ -27,9 +29,11 @@ WHERE rt.oauth_client_public_id IS NOT NULL
   AND rt.oauth_client_row_id IS NULL;
 
 DELETE FROM auth.refresh_tokens r WHERE NOT EXISTS (SELECT 1 FROM auth.users u WHERE u.id = r.user_id);
+ALTER TABLE auth.refresh_tokens DROP CONSTRAINT IF EXISTS refresh_tokens_user_id_fkey;
 ALTER TABLE auth.refresh_tokens
     ADD CONSTRAINT refresh_tokens_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE CASCADE;
 
+ALTER TABLE auth.refresh_tokens DROP CONSTRAINT IF EXISTS refresh_tokens_oauth_client_row_id_fkey;
 ALTER TABLE auth.refresh_tokens
     ADD CONSTRAINT refresh_tokens_oauth_client_row_id_fkey FOREIGN KEY (oauth_client_row_id) REFERENCES auth.clients (id) ON DELETE SET NULL;
 
@@ -66,8 +70,10 @@ WHERE c.tenant_id = e.tenant_id
   AND e.client_row_id IS NULL;
 DELETE FROM auth.embedded_exchange_codes WHERE client_row_id IS NULL;
 ALTER TABLE auth.embedded_exchange_codes ALTER COLUMN client_row_id SET NOT NULL;
+ALTER TABLE auth.embedded_exchange_codes DROP CONSTRAINT IF EXISTS embedded_exchange_codes_client_row_id_fkey;
 ALTER TABLE auth.embedded_exchange_codes
     ADD CONSTRAINT embedded_exchange_codes_client_row_id_fkey FOREIGN KEY (client_row_id) REFERENCES auth.clients (id) ON DELETE CASCADE;
+ALTER TABLE auth.embedded_exchange_codes DROP CONSTRAINT IF EXISTS embedded_exchange_codes_user_id_fkey;
 ALTER TABLE auth.embedded_exchange_codes
     ADD CONSTRAINT embedded_exchange_codes_user_id_fkey FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE CASCADE;
 
@@ -81,6 +87,7 @@ WHERE c.tenant_id = p.tenant_id
   AND p.oauth_client_row_id IS NULL;
 DELETE FROM auth.embedded_pending_registrations WHERE oauth_client_row_id IS NULL;
 ALTER TABLE auth.embedded_pending_registrations ALTER COLUMN oauth_client_row_id SET NOT NULL;
+ALTER TABLE auth.embedded_pending_registrations DROP CONSTRAINT IF EXISTS embedded_pending_oauth_client_row_id_fkey;
 ALTER TABLE auth.embedded_pending_registrations
     ADD CONSTRAINT embedded_pending_oauth_client_row_id_fkey FOREIGN KEY (oauth_client_row_id) REFERENCES auth.clients (id) ON DELETE CASCADE;
 

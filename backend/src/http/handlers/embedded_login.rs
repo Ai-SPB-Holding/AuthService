@@ -20,6 +20,9 @@ use crate::services::app_state::AppState;
 use crate::services::auth_service::{LoginCommand, LoginResult, RegisterCommand};
 use crate::services::errors::AppError;
 
+use super::embedded_i18n::{
+    all_messages, locale_labels, messages_for_locale, resolve_embedded_locale, LOCALES,
+};
 use super::qr_svg::otpauth_url_qr_svg_base64;
 
 const CSRF_COOKIE: &str = "embedded_csrf";
@@ -31,6 +34,9 @@ pub struct EmbeddedLoginQuery {
     /// SPA URL to return after sign-in in a standalone tab (`#embedded_session_code=` is appended).
     #[serde(default)]
     pub return_to: Option<String>,
+    /// Optional locale override when language switcher is enabled (`en`, `ru`, `th`, `ar`, `zh`).
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -232,6 +238,107 @@ fn origin_matches_issuer(site: &str, issuer: &str) -> bool {
     site == iss_norm || origin_allowed(site, issuer.trim())
 }
 
+fn request_scheme_from_headers(headers: &HeaderMap) -> &'static str {
+    if let Some(p) = headers
+        .get(axum::http::HeaderName::from_static("x-forwarded-proto"))
+        .and_then(|v| v.to_str().ok())
+    {
+        let p = p.trim().to_ascii_lowercase();
+        if p == "https" || p.starts_with("https,") {
+            return "https";
+        }
+    }
+    "http"
+}
+
+/// Docker Compose service name for Auth backend (`http://backend:8080` from demo proxies).
+fn is_docker_auth_upstream_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "backend" || h.starts_with("backend:")
+}
+
+/// Host header value (`host:port`) from a site origin URL.
+fn site_origin_to_host_header(origin: &str) -> Option<String> {
+    let u = url::Url::parse(origin.trim()).ok()?;
+    let hostname = u.host_str()?;
+    match u.port() {
+        Some(port) => Some(format!("{hostname}:{port}")),
+        None => Some(hostname.to_string()),
+    }
+}
+
+/// Browser-visible `Host` for embedded requests (forwarded header, docker proxy infer, or upstream).
+fn embedded_browser_host(headers: &HeaderMap, parent_origins: &[String]) -> Option<String> {
+    if let Some(h) = headers
+        .get(axum::http::HeaderName::from_static("x-forwarded-host"))
+        .and_then(|v| v.to_str().ok())
+    {
+        let h = h.split(',').next()?.trim();
+        if !h.is_empty() {
+            return Some(h.to_string());
+        }
+    }
+    let upstream = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if is_docker_auth_upstream_host(upstream) {
+        if let Some(reported) = request_parent_origin(headers) {
+            if parent_origin_ok(Some(reported.as_str()), parent_origins, false)
+                && !origin_same_as_request_host(&reported, Some(upstream))
+                && let Some(h) = site_origin_to_host_header(&reported)
+            {
+                return Some(h);
+            }
+        }
+    }
+    Some(upstream.to_string())
+}
+
+/// Site origin for the incoming request's host (e.g. `http://localhost:7010`).
+fn host_site_origin(headers: &HeaderMap, parent_origins: &[String]) -> Option<String> {
+    let host = embedded_browser_host(headers, parent_origins)?;
+    let scheme = request_scheme_from_headers(headers);
+    parse_site_origin(&format!("{scheme}://{host}/"))
+}
+
+/// True when Referer/Origin is the same site as the browser-visible host (demo `/_auth` proxy).
+fn embedded_request_is_same_site_as_host(
+    headers: &HeaderMap,
+    parent_origins: &[String],
+) -> bool {
+    let Some(reported) = request_parent_origin(headers) else {
+        return false;
+    };
+    let host = embedded_browser_host(headers, parent_origins);
+    origin_same_as_request_host(&reported, host.as_deref())
+}
+
+/// Pick CSRF cookie attributes for this request context.
+///
+/// Same-site / proxied embeds (`http://localhost:7010/_auth/...`) use `SameSite=Lax` without
+/// `Partitioned`. Cross-site embeds (`http://localhost:8080` inside `http://localhost:7010`)
+/// keep `SameSite=None; Secure; Partitioned` (CHIPS).
+fn embedded_csrf_cookie_attrs_for_request(
+    config: &crate::config::AppConfig,
+    headers: &HeaderMap,
+    parent_origins: &[String],
+    relax: bool,
+) -> (bool, &'static str, bool) {
+    if embedded_request_is_same_site_as_host(headers, parent_origins) {
+        let secure = config.embedded_csrf_cookie_secure();
+        return (secure, "Lax", false);
+    }
+    if let Some(host_origin) = host_site_origin(headers, parent_origins)
+        && parent_origin_ok(Some(host_origin.as_str()), parent_origins, relax)
+    {
+        let secure = config.embedded_csrf_cookie_secure();
+        return (secure, "Lax", false);
+    }
+    config.embedded_csrf_cookie_attrs()
+}
+
 /// Parent allowlist **or** request from the auth service document (`Origin` matches `Host`), **or** `SERVER__ISSUER`.
 fn embedded_origin_allowed(
     headers: &HeaderMap,
@@ -246,11 +353,18 @@ fn embedded_origin_allowed(
     if parent_origin_ok(reported, parent_origins, false) {
         return true;
     }
+    if reported.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        if let Some(host_origin) = host_site_origin(headers, parent_origins)
+            && parent_origin_ok(Some(host_origin.as_str()), parent_origins, false)
+        {
+            return true;
+        }
+    }
     let Some(site) = reported.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let host_hdr = headers.get(HOST).and_then(|v| v.to_str().ok());
-    if origin_same_as_request_host(site, host_hdr) {
+    let host = embedded_browser_host(headers, parent_origins);
+    if origin_same_as_request_host(site, host.as_deref()) {
         return true;
     }
     origin_matches_issuer(site, issuer)
@@ -457,19 +571,35 @@ fn embedded_csrf_cookie_pair_headers(
     csrf: &str,
     secure: bool,
     same_site: &str,
+    partitioned: bool,
     ttl_secs: i64,
-) -> Result<(HeaderValue, HeaderValue), AppError> {
-    let clear = format!(
-        "{CSRF_COOKIE}=; Path=/; HttpOnly; SameSite={same_site}; Max-Age=0{}",
-        if secure { "; Secure" } else { "" }
-    );
+) -> Result<(Vec<HeaderValue>, HeaderValue), AppError> {
+    let secure_flag = if secure { "; Secure" } else { "" };
+    let partitioned_flag = if partitioned { "; Partitioned" } else { "" };
+    let flags = format!("{secure_flag}{partitioned_flag}");
+    // Clear legacy + alternate attribute variants (Safari may keep stale cookies if flags differ).
+    let mut clears = Vec::new();
+    for ss in ["Lax", "None"] {
+        for sec in [false, true] {
+            for part in ["", "; Partitioned"] {
+                let sec_flag = if sec { "; Secure" } else { "" };
+                let clear = format!(
+                    "{CSRF_COOKIE}=; Path=/; HttpOnly; SameSite={ss}; Max-Age=0{sec_flag}{part}"
+                );
+                clears.push(
+                    HeaderValue::from_str(&clear)
+                        .map_err(|_| AppError::Internal("invalid Set-Cookie".to_string()))?,
+                );
+            }
+        }
+    }
     let set = format!(
-        "{CSRF_COOKIE}={csrf}; Path=/; HttpOnly; SameSite={same_site}; Max-Age={ttl_secs}{}",
-        if secure { "; Secure" } else { "" }
+        "{CSRF_COOKIE}={csrf}; Path=/; HttpOnly; SameSite={same_site}; Max-Age={ttl_secs}{flags}"
     );
     Ok((
-        HeaderValue::from_str(&clear).map_err(|_| AppError::Internal("invalid Set-Cookie".to_string()))?,
-        HeaderValue::from_str(&set).map_err(|_| AppError::Internal("invalid Set-Cookie".to_string()))?,
+        clears,
+        HeaderValue::from_str(&set)
+            .map_err(|_| AppError::Internal("invalid Set-Cookie".to_string()))?,
     ))
 }
 
@@ -482,9 +612,30 @@ fn apply_embedded_no_store_headers(res: &mut Response) {
     res.headers_mut().insert(EXPIRES, HeaderValue::from_static("0"));
 }
 
-/// `GET /api/embedded/csrf-check` — whether the browser sent `embedded_csrf` (HttpOnly; not readable from JS).
-pub async fn embedded_csrf_check(headers: HeaderMap) -> Response {
-    let mut res = if cookie_csrf_tokens(&headers).iter().any(|t| !t.trim().is_empty()) {
+/// `GET|POST /api/embedded/csrf-check` — whether the browser sent a matching `embedded_csrf` cookie.
+///
+/// POST body `{ "csrf_token": "..." }` verifies the HttpOnly cookie matches the page token (recommended).
+pub async fn embedded_csrf_check(
+    headers: HeaderMap,
+    body: Option<Json<serde_json::Value>>,
+) -> Response {
+    let ok = if let Some(Json(v)) = body {
+        let token = v
+            .get("csrf_token")
+            .and_then(|x| x.as_str())
+            .map(normalize_embedded_csrf_value)
+            .unwrap_or_default();
+        if token.is_empty() {
+            false
+        } else {
+            cookie_csrf_tokens(&headers).iter().any(|t| t == &token)
+        }
+    } else {
+        cookie_csrf_tokens(&headers)
+            .iter()
+            .any(|t| !t.trim().is_empty())
+    };
+    let mut res = if ok {
         StatusCode::NO_CONTENT.into_response()
     } else {
         (
@@ -762,13 +913,19 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         .set_ex(&key, ec.client_id.as_str(), CSRF_TTL_SECS as u64)
         .await?;
 
-    // In cross-site iframes the CSRF cookie must be `SameSite=None; Secure`, otherwise browsers
-    // will not send it on XHR/POST requests from the embedded document.
-    // For local/dev over http keep `Lax` to avoid requiring HTTPS.
-    let secure = state.config.embedded_csrf_cookie_secure();
-    let same_site = if secure { "None" } else { "Lax" };
-    let (cookie_clear_h, cookie_set_h) =
-        embedded_csrf_cookie_pair_headers(&csrf, secure, same_site, CSRF_TTL_SECS)?;
+    let (secure, same_site, partitioned) = embedded_csrf_cookie_attrs_for_request(
+        &state.config,
+        &headers,
+        &ec.parent_origins,
+        relax,
+    );
+    let (cookie_clear_hs, cookie_set_h) = embedded_csrf_cookie_pair_headers(
+        &csrf,
+        secure,
+        same_site,
+        partitioned,
+        CSRF_TTL_SECS,
+    )?;
 
     let post_targets: Vec<String> = ec.parent_origins.clone();
     let target_origin = reported
@@ -780,6 +937,14 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         &ec.parent_origins,
         relax,
     );
+
+    let (locale, show_locale_switcher, dir) = resolve_embedded_locale(
+        q.lang.as_deref(),
+        ec.ui_theme.as_ref(),
+        &state.config.auth.embedded_default_locale,
+        state.config.auth.embedded_show_locale_switcher,
+    );
+    let messages = messages_for_locale(&locale);
 
     let cfg = json!({
         "client_id": ec.client_id,
@@ -793,120 +958,403 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         "protocol_v2": ec.protocol_v2,
         "initial_theme": ec.ui_theme.clone().unwrap_or(serde_json::Value::Null),
         "return_to": return_to,
+        "locale": locale,
+        "dir": dir,
+        "show_locale_switcher": show_locale_switcher,
+        "locales": LOCALES,
+        "locale_labels": locale_labels(),
+        "messages": messages,
+        "all_messages": all_messages(),
     });
     let cfg_json = serde_json::to_string(&cfg).map_err(|e| AppError::Internal(e.to_string()))?;
 
     let html = format!(
         r#"<!DOCTYPE html>
-<html lang="en">
+<html lang="{locale}" dir="{dir}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Account</title>
   <style>
     :root {{
-      --idp-color-primary: #0f3d8a;
-      --idp-color-on-primary: #fff;
-      --idp-color-bg: #fff;
-      --idp-color-surface: #f3f3f3;
-      --idp-color-error: #b00020;
-      --idp-radius-md: 4px;
-      --idp-space-md: 12px;
-      --idp-font: system-ui, sans-serif;
+      --idp-color-primary: #2563eb;
+      --idp-color-primary-hover: #1d4ed8;
+      --idp-color-on-primary: #ffffff;
+      --idp-color-bg: #f1f5f9;
+      --idp-color-surface: #ffffff;
+      --idp-color-text: #0f172a;
+      --idp-color-muted: #64748b;
+      --idp-color-border: #e2e8f0;
+      --idp-color-input-bg: #ffffff;
+      --idp-color-error: #dc2626;
+      --idp-color-error-bg: #fef2f2;
+      --idp-radius-sm: 8px;
+      --idp-radius-md: 12px;
+      --idp-radius-lg: 16px;
+      --idp-space-sm: 8px;
+      --idp-space-md: 16px;
+      --idp-space-lg: 24px;
+      --idp-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      --idp-shadow: 0 4px 24px rgba(15, 23, 42, 0.08);
     }}
     html.idp-scheme-dark {{
-      --idp-color-bg: #121212;
-      --idp-color-surface: #1e1e1e;
-      --idp-color-on-primary: #fff;
+      --idp-color-primary: #3b82f6;
+      --idp-color-primary-hover: #60a5fa;
+      --idp-color-bg: #0f172a;
+      --idp-color-surface: #1e293b;
+      --idp-color-text: #f1f5f9;
+      --idp-color-muted: #94a3b8;
+      --idp-color-border: #334155;
+      --idp-color-input-bg: #0f172a;
+      --idp-color-error: #f87171;
+      --idp-color-error-bg: #450a0a;
+      --idp-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
     }}
-    body {{ font-family: var(--idp-font); margin: 1rem; max-width: 22rem; background: var(--idp-color-bg); color: #111; }}
-    html.idp-scheme-dark body {{ color: #eee; }}
-    label {{ display: block; margin-top: 0.75rem; font-size: 0.875rem; }}
-    input {{ width: 100%; box-sizing: border-box; margin-top: 0.25rem; padding: 0.5rem; border-radius: var(--idp-radius-md); }}
-    button {{ margin-top: 1rem; width: 100%; padding: 0.6rem; cursor: pointer; background: var(--idp-color-primary); color: var(--idp-color-on-primary); border: none; border-radius: var(--idp-radius-md); }}
-    .err {{ color: var(--idp-color-error); font-size: 0.875rem; margin-top: 0.5rem; }}
-    #mfa {{ display: none; margin-top: 1rem; }}
-    .tabs {{ display: flex; gap: 0.35rem; margin: 0.75rem 0 0.25rem; }}
-    .tab {{ flex: 1; padding: 0.45rem 0.35rem; border: 1px solid #ccc; background: var(--idp-color-surface); cursor: pointer; font-size: 0.875rem; border-radius: var(--idp-radius-md); }}
-    .tab.active {{ background: var(--idp-color-bg); border-color: #888; font-weight: 600; }}
+    *, *::before, *::after {{ box-sizing: border-box; }}
+    html, body {{
+      height: 100%;
+      margin: 0;
+    }}
+    body {{
+      font-family: var(--idp-font);
+      background: var(--idp-color-bg);
+      color: var(--idp-color-text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }}
+    .idp-root {{
+      min-height: 100%;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: var(--idp-space-lg) var(--idp-space-md);
+    }}
+    .idp-card {{
+      width: 100%;
+      max-width: 400px;
+      background: var(--idp-color-surface);
+      border: 1px solid var(--idp-color-border);
+      border-radius: var(--idp-radius-lg);
+      box-shadow: var(--idp-shadow);
+      padding: var(--idp-space-lg);
+    }}
+    .idp-header {{ margin-bottom: var(--idp-space-md); }}
+    .idp-title {{
+      margin: 0 0 0.25rem;
+      font-size: 1.375rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--idp-color-text);
+    }}
+    .idp-subtitle {{
+      margin: 0;
+      font-size: 0.875rem;
+      color: var(--idp-color-muted);
+    }}
+    .tabs {{
+      display: flex;
+      gap: 4px;
+      padding: 4px;
+      margin: 0 0 var(--idp-space-md);
+      background: var(--idp-color-bg);
+      border-radius: var(--idp-radius-md);
+      border: 1px solid var(--idp-color-border);
+    }}
+    .tab {{
+      flex: 1;
+      padding: 0.625rem 0.75rem;
+      border: none;
+      background: transparent;
+      color: var(--idp-color-muted);
+      cursor: pointer;
+      font-size: 0.875rem;
+      font-weight: 500;
+      font-family: inherit;
+      border-radius: calc(var(--idp-radius-md) - 4px);
+      transition: background 0.15s, color 0.15s, box-shadow 0.15s;
+    }}
+    .tab:hover:not(.active) {{
+      color: var(--idp-color-text);
+      background: rgba(255, 255, 255, 0.5);
+    }}
+    html.idp-scheme-dark .tab:hover:not(.active) {{
+      background: rgba(255, 255, 255, 0.06);
+    }}
+    .tab.active {{
+      background: var(--idp-color-surface);
+      color: var(--idp-color-primary);
+      font-weight: 600;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1);
+    }}
+    .field {{
+      display: block;
+      margin-bottom: var(--idp-space-md);
+    }}
+    .field-label {{
+      display: block;
+      margin-bottom: 0.375rem;
+      font-size: 0.8125rem;
+      font-weight: 500;
+      color: var(--idp-color-text);
+    }}
+    .field input {{
+      width: 100%;
+      padding: 0.6875rem 0.875rem;
+      font-size: 0.9375rem;
+      font-family: inherit;
+      color: var(--idp-color-text);
+      background: var(--idp-color-input-bg);
+      border: 1px solid var(--idp-color-border);
+      border-radius: var(--idp-radius-sm);
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }}
+    .field select {{
+      width: 100%;
+      padding: 0.6875rem 0.875rem;
+      font-size: 0.9375rem;
+      font-family: inherit;
+      color: var(--idp-color-text);
+      background: var(--idp-color-input-bg);
+      border: 1px solid var(--idp-color-border);
+      border-radius: var(--idp-radius-sm);
+    }}
+    .field input:focus {{
+      outline: none;
+      border-color: var(--idp-color-primary);
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.2);
+    }}
+    html.idp-scheme-dark .field input:focus {{
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+    }}
+    .btn {{
+      display: block;
+      width: 100%;
+      margin-top: var(--idp-space-sm);
+      padding: 0.75rem 1rem;
+      font-size: 0.9375rem;
+      font-weight: 600;
+      font-family: inherit;
+      cursor: pointer;
+      border: none;
+      border-radius: var(--idp-radius-sm);
+      transition: background 0.15s, transform 0.1s;
+    }}
+    .btn:active {{ transform: scale(0.98); }}
+    .btn-primary {{
+      background: var(--idp-color-primary);
+      color: var(--idp-color-on-primary);
+    }}
+    .btn-primary:hover {{ background: var(--idp-color-primary-hover); }}
+    .btn-secondary {{
+      background: transparent;
+      color: var(--idp-color-primary);
+      border: 1px solid var(--idp-color-border);
+      font-weight: 500;
+    }}
+    .btn-secondary:hover {{
+      background: var(--idp-color-bg);
+      border-color: var(--idp-color-primary);
+    }}
+    .err {{
+      color: var(--idp-color-error);
+      background: var(--idp-color-error-bg);
+      font-size: 0.8125rem;
+      margin: 0 0 var(--idp-space-md);
+      padding: 0.625rem 0.75rem;
+      border-radius: var(--idp-radius-sm);
+      border: 1px solid rgba(220, 38, 38, 0.2);
+    }}
+    .err:empty {{ display: none; }}
+    #mfa {{ display: none; margin-top: var(--idp-space-md); padding-top: var(--idp-space-md); border-top: 1px solid var(--idp-color-border); }}
     .panel {{ display: none; }}
     .panel.active {{ display: block; }}
-    .hint {{ font-size: 0.8rem; color: #555; margin-top: 0.5rem; }}
+    .hint {{
+      font-size: 0.8125rem;
+      color: var(--idp-color-muted);
+      margin: 0 0 var(--idp-space-md);
+      line-height: 1.45;
+    }}
+    .hint a {{ color: var(--idp-color-primary); }}
+    #totpRegQr {{
+      display: none;
+      max-width: 100%;
+      height: auto;
+      image-rendering: pixelated;
+      border: 1px solid var(--idp-color-border);
+      border-radius: var(--idp-radius-sm);
+      margin: var(--idp-space-sm) 0;
+    }}
+    #totpRegSecret {{
+      font-size: 0.72rem;
+      white-space: pre-wrap;
+      word-break: break-all;
+      margin: var(--idp-space-sm) 0;
+      padding: 0.5rem;
+      background: var(--idp-color-bg);
+      border-radius: var(--idp-radius-sm);
+      color: var(--idp-color-muted);
+    }}
+    #cookieChecking {{
+      text-align: center;
+      padding: 2rem;
+      color: var(--idp-color-muted);
+    }}
   </style>
 </head>
 <body>
-  <div id="cookieChecking" class="hint">Checking session…</div>
+  <div class="idp-root">
+  <div class="idp-card">
+  <div id="cookieChecking" class="hint" data-i18n="checkingSession">Checking session…</div>
 
   <div id="cookieGate" style="display:none">
-    <p class="hint">This browser blocked cookies for this embedded sign-in. Click below to allow cookies for this site (Safari / strict tracking prevention).</p>
+    <div class="idp-header">
+      <h1 class="idp-title" data-i18n="cookiesRequired">Cookies required</h1>
+      <p class="idp-subtitle" data-i18n="cookiesBlocked">Your browser blocked cookies for embedded sign-in.</p>
+    </div>
+    <p class="hint" data-i18n="cookiesHint">Click below to allow cookies (Safari / strict tracking prevention), or open sign-in in a new tab.</p>
     <div id="cookieGateErr" class="err" role="alert"></div>
-    <button type="button" id="cookieGateBtn">Allow cookies</button>
-    <p class="hint" style="margin-top:0.75rem"><a id="cookieGateOpenTab" href='#' target="_blank" rel="noopener">Open sign-in in a new tab</a></p>
+    <button type="button" id="cookieGateBtn" class="btn btn-primary" data-i18n="allowCookies">Allow cookies</button>
+    <p class="hint" style="margin-top:1rem;text-align:center"><a id="cookieGateOpenTab" href='#' target="_blank" rel="noopener" data-i18n="openNewTab">Open sign-in in a new tab</a></p>
   </div>
 
   <div id="mainUi" style="display:none">
-  <h1>Account</h1>
+  <div id="localeRow" style="display:none;margin-bottom:var(--idp-space-md);">
+    <label class="field" style="margin-bottom:0">
+      <span class="field-label" data-i18n="language">Language</span>
+      <select id="localeSelect" aria-label="Language"></select>
+    </label>
+  </div>
+  <div class="idp-header">
+    <h1 class="idp-title" data-i18n="account">Account</h1>
+    <p class="idp-subtitle" data-i18n="subtitle">Sign in or create an account</p>
+  </div>
   <div id="tabs" class="tabs" style="display:none">
-    <button type="button" class="tab active" id="tabLogin">Login</button>
-    <button type="button" class="tab" id="tabRegister" style="display:none">Register</button>
+    <button type="button" class="tab active" id="tabLogin" data-i18n="signIn">Sign in</button>
+    <button type="button" class="tab" id="tabRegister" style="display:none" data-i18n="register">Register</button>
   </div>
   <div id="err" class="err" role="alert"></div>
 
   <div id="loginPanel" class="panel active">
     <form id="f">
-      <label>Email<input type="email" name="email" autocomplete="username" required></label>
-      <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
-      <button type="submit">Continue</button>
+      <label class="field"><span class="field-label" data-i18n="email">Email</span><input type="email" name="email" autocomplete="username" required></label>
+      <label class="field"><span class="field-label" data-i18n="password">Password</span><input type="password" name="password" autocomplete="current-password" required></label>
+      <button type="submit" class="btn btn-primary" data-i18n="continue">Continue</button>
     </form>
     <div id="mfa">
-      <label>Authenticator code<input type="text" name="totp" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code"></label>
-      <button type="button" id="mfaBtn">Verify</button>
+      <label class="field"><span class="field-label" data-i18n="authenticatorCode">Authenticator code</span><input type="text" name="totp" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code"></label>
+      <button type="button" id="mfaBtn" class="btn btn-primary" data-i18n="verify">Verify</button>
     </div>
   </div>
 
   <div id="registerPanel" class="panel">
     <form id="rf">
-      <label>Email<input type="email" name="email" autocomplete="email" required></label>
-      <label>Password<input type="password" name="password" autocomplete="new-password" required minlength="10"></label>
-      <p class="hint">Minimum 10 characters. We will email a 6-digit code.</p>
-      <button type="submit">Create account</button>
+      <label class="field"><span class="field-label" data-i18n="email">Email</span><input type="email" name="email" autocomplete="email" required></label>
+      <label class="field"><span class="field-label" data-i18n="password">Password</span><input type="password" name="password" autocomplete="new-password" required minlength="10"></label>
+      <p class="hint" data-i18n="passwordHint">Minimum 10 characters. We will email a 6-digit code.</p>
+      <button type="submit" class="btn btn-primary" data-i18n="createAccount">Create account</button>
     </form>
   </div>
 
   <div id="verifyPanel" class="panel">
-    <p class="hint">Enter the code sent to your email.</p>
+    <p class="hint" data-i18n="verifyHint">Enter the code sent to your email.</p>
     <form id="vf">
-      <label>Code<input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
-      <button type="submit">Verify &amp; sign in</button>
+      <label class="field"><span class="field-label" data-i18n="verificationCode">Verification code</span><input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
+      <button type="submit" class="btn btn-primary" data-i18n="verifySignIn">Verify &amp; sign in</button>
     </form>
-    <button type="button" id="resendBtn">Resend code</button>
+    <button type="button" id="resendBtn" class="btn btn-secondary" data-i18n="resendCode">Resend code</button>
   </div>
 
   <div id="loginCtePanel" class="panel">
-    <p class="hint" id="loginCteTitle">2FA is required. We sent a 6-digit code to your email. Enter it to set up the Authenticator.</p>
+    <p class="hint" id="loginCteTitle" data-i18n="loginCteTitle">2FA is required. We sent a 6-digit code to your email. Enter it to set up the Authenticator.</p>
     <form id="lcef">
-      <label>Email code<input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
-      <button type="submit">Continue</button>
+      <label class="field"><span class="field-label" data-i18n="emailCode">Email code</span><input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
+      <button type="submit" class="btn btn-primary" data-i18n="continue">Continue</button>
     </form>
-    <button type="button" id="loginCteResendBtn">Resend code</button>
+    <button type="button" id="loginCteResendBtn" class="btn btn-secondary" data-i18n="resendCode">Resend code</button>
   </div>
 
   <div id="totpRegPanel" class="panel">
-    <p class="hint" id="totpRegTitle"><strong>Authenticator</strong> is required for this client. Scan the QR or use the secret, then enter a 6-digit code.</p>
+    <p class="hint" id="totpRegTitle" data-i18n="totpRegTitle">Authenticator is required for this client. Scan the QR or use the secret, then enter a 6-digit code.</p>
     <p id="totpRegHint" class="hint"></p>
-    <img id="totpRegQr" alt="Scan this QR code with your authenticator app" width="200" height="200"
-      style="display:none;max-width:100%;height:auto;image-rendering:pixelated;border:1px solid #ddd;border-radius:4px;margin:0.5rem 0;" />
-    <pre id="totpRegSecret" style="font-size:0.72rem;white-space:pre-wrap;word-break:break-all;margin:0.5rem 0;"></pre>
+    <img id="totpRegQr" alt="Scan this QR code with your authenticator app" width="200" height="200" />
+    <pre id="totpRegSecret"></pre>
     <form id="tf">
-      <label>Authenticator code<input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
-      <button type="submit">Complete registration</button>
+      <label class="field"><span class="field-label" data-i18n="authenticatorCode">Authenticator code</span><input type="text" name="code" inputmode="numeric" pattern="[0-9]{{6}}" maxlength="6" autocomplete="one-time-code" required></label>
+      <button type="submit" class="btn btn-primary" data-i18n="completeRegistration">Complete registration</button>
     </form>
+  </div>
+  </div>
   </div>
   </div>
 
   <script>
 (function() {{
   const CFG = {cfg_json};
+  const LOCALE_STORAGE_KEY = 'embedded.locale';
+  let currentLocale = CFG.locale || 'en';
+  let currentMessages = CFG.messages || {{}};
+
+  function localeDir(loc) {{
+    return loc === 'ar' ? 'rtl' : 'ltr';
+  }}
+
+  function t(key) {{
+    if (currentMessages && currentMessages[key]) return currentMessages[key];
+    if (CFG.messages && CFG.messages[key]) return CFG.messages[key];
+    return key;
+  }}
+
+  function applyI18n() {{
+    document.querySelectorAll('[data-i18n]').forEach(function(el) {{
+      var k = el.getAttribute('data-i18n');
+      if (k) el.textContent = t(k);
+    }});
+  }}
+
+  function setLocale(loc) {{
+    if (!CFG.all_messages || !CFG.all_messages[loc]) return;
+    currentLocale = loc;
+    currentMessages = CFG.all_messages[loc];
+    document.documentElement.lang = loc;
+    document.documentElement.dir = localeDir(loc);
+    if (CFG.show_locale_switcher) {{
+      try {{ sessionStorage.setItem(LOCALE_STORAGE_KEY, loc); }} catch (e) {{}}
+    }}
+    applyI18n();
+    var sel = document.getElementById('localeSelect');
+    if (sel && sel.value !== loc) sel.value = loc;
+  }}
+
+  function initLocaleSwitcher() {{
+    if (CFG.show_locale_switcher) {{
+      var stored = null;
+      try {{ stored = sessionStorage.getItem(LOCALE_STORAGE_KEY); }} catch (e) {{}}
+      if (stored && CFG.all_messages && CFG.all_messages[stored]) {{
+        setLocale(stored);
+      }}
+      var row = document.getElementById('localeRow');
+      var sel = document.getElementById('localeSelect');
+      if (row && sel) {{
+        row.style.display = '';
+        var locs = CFG.locales || ['en', 'ru', 'th', 'ar', 'zh'];
+        var labels = CFG.locale_labels || {{}};
+        locs.forEach(function(loc) {{
+          var opt = document.createElement('option');
+          opt.value = loc;
+          opt.textContent = labels[loc] || loc;
+          if (loc === currentLocale) opt.selected = true;
+          sel.appendChild(opt);
+        }});
+        sel.addEventListener('change', function() {{
+          setLocale(sel.value);
+        }});
+      }}
+    }}
+    applyI18n();
+  }}
+
+  initLocaleSwitcher();
+
   let stepUpToken = null;
   let regEvToken = null;
   let regEnrollToken = null;
@@ -957,10 +1405,24 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     document.getElementById('err').textContent = m || '';
   }}
 
+  /** Prefix when page is served under a reverse proxy (e.g. /_auth/embedded-login on demo apps). */
+  function embeddedApiPrefix() {{
+    var p = window.location.pathname || '';
+    var marker = '/embedded-login';
+    var i = p.indexOf(marker);
+    if (i > 0) return p.slice(0, i);
+    return '';
+  }}
+  function apiUrl(path) {{
+    var prefix = embeddedApiPrefix();
+    if (!path || path.charAt(0) !== '/') path = '/' + (path || '');
+    return prefix + path;
+  }}
+
   /** Mint one-time BFF code (never send short-lived access_token to parent). */
   async function postAuthSuccessBff(accessToken) {{
     try {{
-      const res = await fetch('/api/session-code', {{
+      const res = await fetch(apiUrl('/api/session-code'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -998,7 +1460,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
             window.location.replace(ru.toString());
             setTimeout(function() {{ try {{ window.close(); }} catch (eC) {{}} }}, 400);
           }} catch (eR) {{
-            showErr('Signed in. You can close this window.');
+            showErr(t('signedInClose'));
           }}
           return true;
         }}
@@ -1042,7 +1504,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     const totpRegQr = document.getElementById('totpRegQr');
     totpRegQr.removeAttribute('src');
     totpRegQr.style.display = 'none';
-    const totpPath = isLoginCte ? '/api/login/client-totp-enroll/setup' : '/api/register/client-totp/setup';
+    const totpPath = isLoginCte ? apiUrl('/api/login/client-totp-enroll/setup') : apiUrl('/api/register/client-totp/setup');
     try {{
       const res = await fetch(totpPath, {{
         method: 'POST',
@@ -1110,7 +1572,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       csrf_token: CFG.csrf_token
     }};
     try {{
-      const res = await fetch('/api/login', {{
+      const res = await fetch(apiUrl('/api/login'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1119,7 +1581,19 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       const data = await res.json().catch(function() {{ return {{}}; }});
       if (res.ok && data.access_token) {{
         const ok = await postAuthSuccessBff(data.access_token);
-        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr('Signed in. You can close this window.');
+        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr(t('signedInClose'));
+        return;
+      }}
+      if (data.client_totp_enrollment_required && data.enrollment_token) {{
+        isLoginCte = true;
+        loginCteEmailToken = null;
+        regEnrollToken = data.enrollment_token;
+        f.style.display = 'none';
+        mfa.style.display = 'none';
+        document.getElementById('totpRegTitle').textContent = t('totpRegTitle');
+        showPanel('totpReg');
+        showErr('');
+        await runTotpSetup();
         return;
       }}
       if (data.client_totp_enroll_email_required && data.email_verification_token) {{
@@ -1128,7 +1602,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         f.style.display = 'none';
         mfa.style.display = 'none';
         showPanel('loginCte');
-        showErr('Check your email for the 6-digit code.');
+        showErr(t('loginCteTitle'));
         return;
       }}
       if (data.mfa_required && data.step_up_token) {{
@@ -1155,7 +1629,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     if (!stepUpToken) return;
     showErr('');
     try {{
-      const res = await fetch('/auth/login/mfa', {{
+      const res = await fetch(apiUrl('/auth/login/mfa'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1164,7 +1638,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       const data = await res.json().catch(function() {{ return {{}}; }});
       if (res.ok && data.access_token) {{
         const ok = await postAuthSuccessBff(data.access_token);
-        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr('Signed in.');
+        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr(t('signedIn'));
         return;
       }}
       postErr(data.code || 'MFA_FAILED', data.error || '');
@@ -1190,7 +1664,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       email_verification_token: loginCteEmailToken
     }};
     try {{
-      const res = await fetch('/api/login/verify-client-totp-enroll-email', {{
+      const res = await fetch(apiUrl('/api/login/verify-client-totp-enroll-email'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1200,7 +1674,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       if (res.ok && data.client_totp_enroll_setup_token) {{
         regEnrollToken = data.client_totp_enroll_setup_token;
         loginCteEmailToken = null;
-        document.getElementById('totpRegTitle').innerHTML = '<strong>Authenticator</strong> is required. Scan the QR, then enter a 6-digit code to sign in.';
+        document.getElementById('totpRegTitle').textContent = t('totpRegTitle');
         showPanel('totpReg');
         showErr('Add this account in your app, then enter a code below.');
         await runTotpSetup();
@@ -1222,7 +1696,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     }}
     showErr('');
     try {{
-      const res = await fetch('/api/login/resend-client-totp-enroll-email', {{
+      const res = await fetch(apiUrl('/api/login/resend-client-totp-enroll-email'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1263,7 +1737,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       csrf_token: CFG.csrf_token
     }};
     try {{
-      const res = await fetch('/api/register', {{
+      const res = await fetch(apiUrl('/api/register'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1301,7 +1775,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       email_verification_token: regEvToken
     }};
     try {{
-      const res = await fetch('/api/register/verify-email', {{
+      const res = await fetch(apiUrl('/api/register/verify-email'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1312,7 +1786,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         isLoginCte = false;
         regEnrollToken = data.enrollment_token;
         regEvToken = null;
-        document.getElementById('totpRegTitle').innerHTML = '<strong>Authenticator</strong> is required for this client. Scan the QR or use the secret, then enter a 6-digit code.';
+        document.getElementById('totpRegTitle').textContent = t('totpRegTitle');
         showPanel('totpReg');
         showErr('Set up Authenticator to finish registration.');
         await runTotpSetup();
@@ -1320,7 +1794,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       }}
       if (res.ok && data.access_token) {{
         const ok = await postAuthSuccessBff(data.access_token);
-        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr('Account verified. You are signed in.');
+        if (ok && !CFG.return_to && window.self === window.top && !window.frameElement) showErr(t('accountVerified'));
         return;
       }}
       const code = data.code || 'VERIFY_FAILED';
@@ -1346,7 +1820,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
       enrollment_token: regEnrollToken,
       code: (fd.get('code') || '').toString().trim()
     }};
-    const totpVPath = isLoginCte ? '/api/login/client-totp-enroll/verify' : '/api/register/client-totp/verify';
+    const totpVPath = isLoginCte ? apiUrl('/api/login/client-totp-enroll/verify') : apiUrl('/api/register/client-totp/verify');
     try {{
       const res = await fetch(totpVPath, {{
         method: 'POST',
@@ -1359,7 +1833,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         const ok = await postAuthSuccessBff(data.access_token);
         if (ok) {{
           if (!CFG.return_to && window.self === window.top && !window.frameElement) {{
-            showErr(isLoginCte ? 'Signed in.' : 'Registered and signed in.');
+            showErr(isLoginCte ? t('signedIn') : t('registeredSignedIn'));
           }}
           regEnrollToken = null;
           isLoginCte = false;
@@ -1382,7 +1856,7 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     }}
     showErr('');
     try {{
-      const res = await fetch('/api/register/resend-code', {{
+      const res = await fetch(apiUrl('/api/register/resend-code'), {{
         method: 'POST',
         credentials: 'include',
         headers: {{ 'Content-Type': 'application/json' }},
@@ -1408,9 +1882,16 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
   }});
 
   let mergedTheme = {{ v: 1 }};
+  function normParentOrigin(og) {{
+    return String(og || '').replace(/\/+$/, '');
+  }}
   function allowParentOrigin(og) {{
+    const site = normParentOrigin(og);
+    if (!site) return false;
     const a = CFG.allowed_parent_origins || [];
-    for (let i = 0; i < a.length; i++) {{ if (a[i] === og) return true; }}
+    for (let i = 0; i < a.length; i++) {{
+      if (normParentOrigin(a[i]) === site) return true;
+    }}
     return false;
   }}
   function applyTheme(t) {{
@@ -1492,7 +1973,13 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
 
   async function runCsrfProbe() {{
     try {{
-      var res = await fetch('/api/embedded/csrf-check', {{ credentials: 'include', cache: 'no-store' }});
+      var res = await fetch(apiUrl('/api/embedded/csrf-check'), {{
+        method: 'POST',
+        credentials: 'include',
+        cache: 'no-store',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ csrf_token: CFG.csrf_token }})
+      }});
       return res.status === 204;
     }} catch (e) {{
       return false;
@@ -1506,6 +1993,15 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     emitEmbedReadyOnce();
   }}
 
+  function cookiesLikelyFirstParty() {{
+    try {{
+      if (window.top === window.self) return true;
+      return window.location.origin === window.parent.location.origin;
+    }} catch (e) {{
+      return false;
+    }}
+  }}
+
   async function bootEmbedded() {{
     var checkingEl = document.getElementById('cookieChecking');
     var gateEl = document.getElementById('cookieGate');
@@ -1513,13 +2009,19 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
     document.getElementById('cookieGateOpenTab').href = window.location.href;
 
     var ok = await runCsrfProbe();
-    if (ok) {{
+    if (ok || cookiesLikelyFirstParty()) {{
       showMainUi();
       return;
     }}
     checkingEl.style.display = 'none';
     gateEl.style.display = 'block';
-    gateErr.textContent = '';
+    var retried = false;
+    try {{
+      retried = !!new URL(window.location.href).searchParams.get('_emb');
+    }} catch (e) {{}}
+    gateErr.textContent = retried
+      ? 'Cookies are still blocked. Use the same hostname as the demo (localhost vs 127.0.0.1), clear site data for this host, or allow cross-site cookies in browser settings.'
+      : '';
   }}
 
   document.getElementById('cookieGateBtn').addEventListener('click', async function() {{
@@ -1530,27 +2032,14 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
         await document.requestStorageAccess();
       }}
     }} catch (e) {{
-      gateErr.textContent = (e && e.message) ? e.message : String(e);
+      /* Safari may deny; reload below still picks up SameSite=Lax cookies on same-site proxy. */
     }}
-    var ok = await runCsrfProbe();
-    if (ok) {{
-      try {{
-        var u = new URL(window.location.href);
-        u.searchParams.set('_emb', String(Date.now()));
-        window.location.replace(u.toString());
-        return;
-      }} catch (e) {{
-        showMainUi();
-      }}
-    }} else {{
-      try {{
-        if (!sessionStorage.getItem('emb_csrf_reload_once')) {{
-          sessionStorage.setItem('emb_csrf_reload_once', '1');
-          window.location.reload();
-          return;
-        }}
-      }} catch (e) {{}}
-      gateErr.textContent = 'Cookies are still blocked in this frame. Use “Open sign-in in a new tab” below or allow cross-site cookies for this site.';
+    try {{
+      var u = new URL(window.location.href);
+      u.searchParams.set('_emb', String(Date.now()));
+      window.location.replace(u.toString());
+    }} catch (e) {{
+      window.location.reload();
     }}
   }});
 
@@ -1576,7 +2065,9 @@ Add your demo app’s exact origin(s) under OAuth client <strong>Parent origins<
             "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()",
         ),
     );
-    res.headers_mut().append(SET_COOKIE, cookie_clear_h);
+    for clear_h in cookie_clear_hs {
+        res.headers_mut().append(SET_COOKIE, clear_h);
+    }
     res.headers_mut().append(SET_COOKIE, cookie_set_h);
     apply_embedded_no_store_headers(&mut res);
     Ok(res)
@@ -1656,16 +2147,16 @@ pub async fn embedded_login_api(
             .into_response(),
             false,
         ),
-        LoginResult::ClientTotpEnrollEmailRequired {
-            client_totp_enroll_email_required,
-            email_verification_token,
+        LoginResult::ClientTotpEnrollmentRequired {
+            client_totp_enrollment_required,
+            enrollment_token,
             token_type,
             expires_in,
             oauth_client_id,
         } => (
             Json(json!({
-                "client_totp_enroll_email_required": client_totp_enroll_email_required,
-                "email_verification_token": email_verification_token,
+                "client_totp_enrollment_required": client_totp_enrollment_required,
+                "enrollment_token": enrollment_token,
                 "token_type": token_type,
                 "expires_in": expires_in,
                 "oauth_client_id": oauth_client_id,
@@ -1760,6 +2251,7 @@ pub async fn embedded_register_api(
             .start_embedded_pending_registration(
                 ec.tenant_id,
                 &ec.client_id,
+                ec.client_row_id,
                 &email,
                 &hash,
                 &ec.client_id,
@@ -2323,7 +2815,7 @@ pub async fn embedded_register_client_totp_verify(
 
 // --- Login: client MFA required but not enrolled — email first, then client TOTP (no access token) ---
 
-/// `POST /api/login/verify-client-totp-enroll-email` — after `LoginResult::ClientTotpEnrollEmailRequired`.
+/// `POST /api/login/verify-client-totp-enroll-email` — legacy email gate (login now returns setup token directly).
 pub async fn embedded_login_verify_cte_email(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2631,5 +3123,93 @@ mod client_ip_unit_tests {
         let conn = Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)), 1234));
         let ip = client_ip(&h, conn, true);
         assert_eq!(ip, "9.9.9.9");
+    }
+}
+
+#[cfg(test)]
+mod embedded_cookie_unit_tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    fn hdrs(referer: Option<&str>, host: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(HOST, HeaderValue::from_str(host).unwrap());
+        if let Some(r) = referer {
+            h.insert(REFERER, HeaderValue::from_str(r).unwrap());
+        }
+        h
+    }
+
+    fn parents7010() -> Vec<String> {
+        vec![
+            "http://localhost:7010".to_string(),
+            "http://127.0.0.1:7010".to_string(),
+        ]
+    }
+
+    fn parents7011() -> Vec<String> {
+        vec![
+            "http://localhost:7011".to_string(),
+            "http://127.0.0.1:7011".to_string(),
+        ]
+    }
+
+    #[test]
+    fn same_site_proxy_detected_from_referer() {
+        let h = hdrs(Some("http://localhost:7010/"), "localhost:7010");
+        assert!(embedded_request_is_same_site_as_host(&h, &parents7010()));
+    }
+
+    #[test]
+    fn cross_site_embed_not_same_host() {
+        let h = hdrs(Some("http://localhost:7010/"), "localhost:8080");
+        assert!(!embedded_request_is_same_site_as_host(&h, &parents7010()));
+    }
+
+    #[test]
+    fn host_site_origin_includes_port() {
+        let h = hdrs(None, "localhost:7010");
+        assert_eq!(
+            host_site_origin(&h, &parents7010()).as_deref(),
+            Some("http://localhost:7010")
+        );
+    }
+
+    #[test]
+    fn same_site_proxy_with_forwarded_host() {
+        let mut h = hdrs(Some("http://localhost:7010/"), "backend:8080");
+        h.insert(
+            axum::http::HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("localhost:7010"),
+        );
+        assert!(embedded_request_is_same_site_as_host(&h, &parents7010()));
+    }
+
+    #[test]
+    fn docker_proxy_infers_browser_host_from_referer() {
+        let h = hdrs(Some("http://localhost:7011/"), "backend:8080");
+        assert_eq!(
+            embedded_browser_host(&h, &parents7011()).as_deref(),
+            Some("localhost:7011")
+        );
+        assert!(embedded_request_is_same_site_as_host(&h, &parents7011()));
+    }
+
+    #[test]
+    fn top_level_on_parent_host_allowed_without_referer() {
+        let mut h = hdrs(None, "backend:8080");
+        h.insert(
+            axum::http::HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("localhost:7010"),
+        );
+        let parents = parents7010();
+        assert!(embedded_origin_allowed(
+            &h,
+            None,
+            &parents,
+            false,
+            "http://localhost:8080",
+        ));
     }
 }

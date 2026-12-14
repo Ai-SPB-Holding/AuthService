@@ -155,9 +155,17 @@ impl TotpService {
     async fn mfa_login_rate(&self, user_id: Uuid) -> Result<(), AppError> {
         let key = self.config.redis.key(&format!("mfa:login:totp:{user_id}"));
         let mut c = self.redis.clone();
-        let n: i64 = c.incr(&key, 1).await?;
+        let n: i64 = match c.incr(&key, 1).await {
+            Ok(n) => n,
+            Err(e) => {
+                tracing::warn!(error = %e, %user_id, "mfa login rate limit redis unavailable; skipping");
+                return Ok(());
+            }
+        };
         if n == 1 {
-            let _: () = c.expire(&key, 300).await?;
+            if let Err(e) = c.expire::<_, ()>(&key, 300).await {
+                tracing::warn!(error = %e, %user_id, "mfa login rate limit expire failed");
+            }
         }
         if n > 15 {
             return Err(AppError::Forbidden);

@@ -1,0 +1,20 @@
+# Development image: source is bind-mounted by `docker-compose.dev.yml`,
+# the binary is rebuilt by `cargo watch` on every save (no release build).
+FROM rust:1.88-bookworm
+
+RUN apt-get update \
+	&& apt-get install -y --no-install-recommends ca-certificates curl pkg-config \
+	&& rm -rf /var/lib/apt/lists/* \
+	&& cargo install cargo-watch --locked
+
+WORKDIR /app
+
+# Build artifacts live in a named volume (see docker-compose.dev.yml) so the
+# host `backend/target` (macOS) never mixes with the container (linux) output.
+ENV CARGO_TARGET_DIR=/app/target-dev \
+	CARGO_INCREMENTAL=1 \
+	RUST_LOG=info,auth_service=debug,tower_http=info
+
+EXPOSE 8080
+
+CMD ["cargo", "watch", "-w", "src", "-w", "migrations", "-x", "run"]

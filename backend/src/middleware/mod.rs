@@ -1,7 +1,14 @@
+pub mod access_log;
 pub mod admin;
 pub mod admin_audience;
+pub mod dev_portal;
 pub mod authz;
+pub mod client_ip;
+pub mod trusted_proxy;
 pub mod http_security;
 pub mod rate_limit;
+pub mod security;
+pub mod service_user_access;
 pub mod settings_access;
+pub mod tenant_manager;
 pub mod user;

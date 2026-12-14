@@ -6,6 +6,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 
+use crate::middleware::client_ip;
 use crate::services::app_state::AppState;
 use crate::services::errors::AppError;
 
@@ -16,7 +17,8 @@ pub async fn oauth_and_embedded_rate_limit(
     req: Request<Body>,
     next: Next,
 ) -> Result<Response, AppError> {
-    let ip = addr.ip().to_string();
+    let trusted = state.config.access_log.trusted_proxy_peers();
+    let ip = client_ip::resolve_client_ip(&req, addr, &trusted);
     let path = req.uri().path();
     match path {
         "/token" | "/oauth2/token" => {

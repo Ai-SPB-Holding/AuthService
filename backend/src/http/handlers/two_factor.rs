@@ -11,10 +11,13 @@ use crate::security::jwt::AccessClaims;
 use crate::services::{app_state::AppState, errors::AppError};
 
 use super::admin_portal::insert_audit_log;
+use super::qr_svg::otpauth_url_qr_svg_base64;
 
 #[derive(Debug, Deserialize)]
 pub struct TwoFaVerifyBody {
     pub code: String,
+    #[serde(default)]
+    pub set_idp_session: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,9 +52,11 @@ pub async fn setup_2fa(
             .fetch_one(&state.pool)
             .await?;
     let (url, base32) = state.totp.begin_setup(sub, tenant_id, &email).await?;
+    let qr_svg_base64 = otpauth_url_qr_svg_base64(&url)?;
     Ok(Json(serde_json::json!({
         "otpauth_url": url,
         "secret_base32": base32,
+        "qr_svg_base64": qr_svg_base64,
     })))
 }
 
@@ -60,7 +65,10 @@ pub async fn verify_2fa(
     State(state): State<Arc<AppState>>,
     Extension(principal): Extension<BearerPrincipal>,
     Json(b): Json<TwoFaVerifyBody>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<axum::response::Response, AppError> {
+    use axum::http::header::SET_COOKIE;
+    use axum::response::IntoResponse;
+
     let (sub, tenant_id) = principal_user_tenant(&principal)?;
     state.totp.complete_setup(sub, tenant_id, &b.code).await?;
     if let BearerPrincipal::TotpEnroll(ref c) = principal {
@@ -68,23 +76,115 @@ pub async fn verify_2fa(
             .auth
             .issue_session_after_totp_enrollment(sub, tenant_id, c.login_audience.as_str())
             .await?;
-        return Ok(Json(serde_json::json!({
+        let v = serde_json::json!({
             "ok": true,
             "totp_enabled": true,
             "access_token": pair.access_token,
             "refresh_token": pair.refresh_token,
             "token_type": pair.token_type,
             "expires_in": pair.expires_in,
-        })));
+        });
+        let mut res = Json(v).into_response();
+        if b.set_idp_session == Some(true)
+            && state.auth.jwt.idp_session_secret_configured()
+            && let Ok(sess) = state.auth.jwt.mint_idp_session(sub, tenant_id)
+            && let Ok(h) = axum::http::HeaderValue::from_str(&format!(
+                "idp_session={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600",
+                sess
+            ))
+        {
+            res.headers_mut().insert(SET_COOKIE, h);
+        }
+        return Ok(res);
     }
-    Ok(Json(
-        serde_json::json!({ "ok": true, "totp_enabled": true }),
-    ))
+    Ok(Json(serde_json::json!({ "ok": true, "totp_enabled": true })).into_response())
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TwoFaDisableBody {
     pub code: String,
+}
+
+fn claims_user_tenant(claims: &AccessClaims) -> Result<(Uuid, Uuid), AppError> {
+    Ok((
+        Uuid::parse_str(&claims.sub).map_err(|_| AppError::Unauthorized)?,
+        Uuid::parse_str(&claims.tenant_id).map_err(|_| AppError::Unauthorized)?,
+    ))
+}
+
+/// POST /admin/self/2fa/setup — dashboard admin enrolls own TOTP (admin API audience).
+pub async fn admin_self_setup_2fa(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<AccessClaims>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (sub, tenant_id) = claims_user_tenant(&claims)?;
+    let email: String =
+        sqlx::query_scalar("SELECT email FROM users WHERE id = $1 AND tenant_id = $2")
+            .bind(sub)
+            .bind(tenant_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let (url, base32) = state.totp.begin_setup(sub, tenant_id, &email).await?;
+    let qr_svg_base64 = otpauth_url_qr_svg_base64(&url)?;
+    let actor = Some(sub);
+    insert_audit_log(
+        &state.pool,
+        tenant_id,
+        actor,
+        "user_mfa.admin_self_setup",
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "otpauth_url": url,
+        "secret_base32": base32,
+        "qr_svg_base64": qr_svg_base64,
+    })))
+}
+
+/// POST /admin/self/2fa/verify
+pub async fn admin_self_verify_2fa(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<AccessClaims>,
+    Json(b): Json<TwoFaVerifyBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (sub, tenant_id) = claims_user_tenant(&claims)?;
+    state.totp.complete_setup(sub, tenant_id, &b.code).await?;
+    insert_audit_log(
+        &state.pool,
+        tenant_id,
+        Some(sub),
+        "user_mfa.admin_self_verify",
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "totp_enabled": true }),
+    ))
+}
+
+/// POST /admin/self/2fa/disable
+pub async fn admin_self_disable_2fa(
+    State(state): State<Arc<AppState>>,
+    Extension(claims): Extension<AccessClaims>,
+    Json(b): Json<TwoFaDisableBody>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    let (sub, tenant_id) = claims_user_tenant(&claims)?;
+    state.totp.disable(sub, tenant_id, &b.code).await?;
+    insert_audit_log(
+        &state.pool,
+        tenant_id,
+        Some(sub),
+        "user_mfa.admin_self_disable",
+        None,
+        None,
+    )
+    .await;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "totp_enabled": false }),
+    ))
 }
 
 /// POST /2fa/disable

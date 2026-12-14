@@ -36,6 +36,33 @@ pub fn validate_embedded_ui_theme(input: Option<&Value>) -> Result<Option<Value>
         })
         .transpose()?;
 
+    // Locale prefs (used by embedded login i18n; not design tokens).
+    let locale = obj
+        .get("locale")
+        .map(|x| {
+            x.as_str()
+                .ok_or_else(|| "locale must be a string".to_string())
+                .and_then(|s| {
+                    let t = s.trim();
+                    if t.is_empty() {
+                        return Ok(None);
+                    }
+                    match t.to_ascii_lowercase().as_str() {
+                        "en" | "ru" | "th" | "ar" | "zh" => Ok(Some(t.to_ascii_lowercase())),
+                        _ => Err("locale must be en, ru, th, ar, or zh".to_string()),
+                    }
+                })
+        })
+        .transpose()?
+        .flatten();
+    let show_locale_switcher = obj
+        .get("show_locale_switcher")
+        .map(|x| {
+            x.as_bool()
+                .ok_or_else(|| "show_locale_switcher must be a boolean".to_string())
+        })
+        .transpose()?;
+
     let mut out = Map::new();
     out.insert("v".to_string(), json!(1));
     if let Some(cs) = color_scheme {
@@ -53,8 +80,25 @@ pub fn validate_embedded_ui_theme(input: Option<&Value>) -> Result<Option<Value>
     if let Some(f) = obj.get("font") {
         out.insert("font".to_string(), parse_font(f)?);
     }
+    if let Some(loc) = locale {
+        out.insert("locale".to_string(), json!(loc));
+    }
+    if let Some(show) = show_locale_switcher {
+        out.insert("show_locale_switcher".to_string(), json!(show));
+    }
     for k in obj.keys() {
-        if !["v", "colorScheme", "colors", "radius", "spacing", "font"].contains(&k.as_str()) {
+        if ![
+            "v",
+            "colorScheme",
+            "colors",
+            "radius",
+            "spacing",
+            "font",
+            "locale",
+            "show_locale_switcher",
+        ]
+        .contains(&k.as_str())
+        {
             return Err(format!("unknown theme key: {k}"));
         }
     }
@@ -203,6 +247,27 @@ mod tests {
     #[test]
     fn rejects_url_in_color() {
         let v = json!({ "v": 1, "colors": { "primary": "url(//evil)" } });
+        assert!(validate_embedded_ui_theme(Some(&v)).is_err());
+    }
+
+    #[test]
+    fn accepts_locale_prefs() {
+        let v = json!({
+            "v": 1,
+            "locale": "ru",
+            "show_locale_switcher": false
+        });
+        let out = validate_embedded_ui_theme(Some(&v)).unwrap().unwrap();
+        assert_eq!(out.get("locale").and_then(|x| x.as_str()), Some("ru"));
+        assert_eq!(
+            out.get("show_locale_switcher").and_then(|x| x.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_locale() {
+        let v = json!({ "v": 1, "locale": "de" });
         assert!(validate_embedded_ui_theme(Some(&v)).is_err());
     }
 }
