@@ -1,0 +1,8 @@
+# Override for `traffic-docker-test` (deterministic gzip/retention off).
+# Access log path uses the code default `var/log/authservice` → `/app/var/log/authservice` in the image;
+# the main `docker-compose.yml` already mounts `access_logs` there.
+services:
+  backend:
+    environment:
+      ACCESS_LOG__GZIP_ROTATED_FILES: "false"
+      ACCESS_LOG__RETENTION_DAYS: "0"

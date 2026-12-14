@@ -79,18 +79,33 @@ Production-oriented Auth/IAM service with Axum + SQLx + Redis and OIDC-compatibl
 
 ## Run
 
+### Docker dev mode (hot reload)
+
+```sh
+make -f Makefile.docker dev      # backend (cargo watch) + postgres + redis + migrations
+make -f Makefile.docker dev-ui   # same + Vite dashboard on http://localhost:5174
+make -f Makefile.docker dev-logs # tail backend logs
+make -f Makefile.docker dev-down # stop
+```
+
+Compose file: `deploy/docker/docker-compose.dev.yml`, dev image: `backend/Dockerfile.dev`.
+Source is bind-mounted; edits to `backend/src` restart the service automatically.
+
+### Local (without Docker for the backend)
+
 1. Copy `.env.example` to `.env` and fill real keys.
 2. Start dependencies:
-   - `docker compose up -d postgres redis`
-3. Apply SQL migrations in order (`backend/migrations/0001_init.sql` through `0014_embedded_session_exchange.sql`). Example:
-
-   `docker compose exec -T postgres psql -U auth -d auth < backend/migrations/0001_init.sql`
+   - `docker compose -f deploy/docker/docker-compose.yml up -d postgres redis`
+3. Apply SQL migrations in order (all files under `backend/migrations/`), e.g.:
+   - `make -f Makefile.docker migrate` (stack must be up) or
+   - `docker compose -f deploy/docker/docker-compose.yml exec -T postgres psql -U auth -d auth < backend/migrations/0001_init.sql`
 4. Start service:
    - `cargo run`
 
 ## Docker
 
-- `docker compose up --build`
+- Production-like stack (compose files live in `deploy/docker/`): `make -f Makefile.docker up` / `make -f Makefile.docker down`
+- Full list of targets: `make -f Makefile.docker help`
 
 ## Dashboard Settings & client delegates
 
@@ -99,6 +114,6 @@ Production-oriented Auth/IAM service with Axum + SQLx + Redis and OIDC-compatibl
 
 ### Service-wide admin (all tenants in dashboard)
 
-- By default, `/admin/*` is scoped to the **`tenant_id` in the JWT** (the tenant you used at login). A new user from `make user-add` is in a **new** tenant, so the dashboard only shows that org until you add more users there.
+- By default, `/admin/*` is scoped to the **`tenant_id` in the JWT** (the tenant you used at login). A new user from `make -f Makefile.users user-add ...` is in a **new** tenant, so the dashboard only shows that org until you add more users there.
 - Set **`AUTH__GLOBAL_ADMIN_USER_IDS`** to a comma-separated list of **user UUIDs** (from `users.id`) for accounts that should see **all tenants**: aggregate dashboard metrics, list all users/clients/sessions, RBAC with optional `tenant_id` on each row, etc. Restart the API after changing `.env`.
-- Example: add your first operator’s `id` (from `make user-list`) and keep logging in with that user to manage the whole deployment.
+- Example: add your first operator’s `id` (from `make -f Makefile.users user-list TENANT_ID=<uuid>`) and keep logging in with that user to manage the whole deployment.

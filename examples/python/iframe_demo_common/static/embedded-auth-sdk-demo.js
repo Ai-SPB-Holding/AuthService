@@ -71,11 +71,30 @@
       }
     }
 
-    function load() {
+    function embeddedLoginUrl(extra) {
       var src = new URL(joinUrl(options.issuer, "/embedded-login"));
       src.searchParams.set("client_id", options.clientId);
       src.searchParams.set("_pv", String(Date.now()));
-      iframe.src = src.toString();
+      if (options.returnTo) {
+        src.searchParams.set("return_to", options.returnTo);
+      }
+      if (extra) {
+        Object.keys(extra).forEach(function (k) {
+          src.searchParams.set(k, extra[k]);
+        });
+      }
+      return src.toString();
+    }
+
+    function load() {
+      iframe.src = embeddedLoginUrl();
+    }
+
+    function openSignInInNewTab() {
+      if (!options.returnTo) {
+        throw new Error("returnTo is required for openSignInInNewTab");
+      }
+      window.open(embeddedLoginUrl(), "_blank", "noopener,noreferrer");
     }
 
     function send(type, extra) {
@@ -108,6 +127,8 @@
       iframe: iframe,
       load: load,
       destroy: destroy,
+      embeddedLoginUrl: embeddedLoginUrl,
+      openSignInInNewTab: openSignInInNewTab,
       initHandshake: function () {
         send("INIT");
       },

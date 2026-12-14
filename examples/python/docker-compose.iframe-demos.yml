@@ -1,0 +1,68 @@
+services:
+  demo-7010:
+    build: .
+    container_name: iframe-demo-7010
+    ports:
+      - "7010:7010"
+    env_file:
+      - .env.iframe.701x
+    environment:
+      DEMO_MODULE: iframe_client_7010_login_only
+      DEMO_PORT_7010: "7010"
+      DEMO_BIND: "0.0.0.0"
+      AUTH_API_BASE: http://host.docker.internal:8080
+      AUTH_PUBLIC_ORIGIN: http://localhost:8080
+      DEMO_AUTH_PROXY: "1"
+      SQLITE_PATH: /data/demo.sqlite3
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - demo-7010-data:/data
+    restart: unless-stopped
+
+  demo-7011:
+    build: .
+    container_name: iframe-demo-7011
+    ports:
+      - "7011:7011"
+    env_file:
+      - .env.iframe.701x
+    environment:
+      DEMO_MODULE: iframe_client_7011_register_email
+      DEMO_PORT_7011: "7011"
+      DEMO_BIND: "0.0.0.0"
+      AUTH_API_BASE: http://host.docker.internal:8080
+      AUTH_PUBLIC_ORIGIN: http://localhost:8080
+      DEMO_AUTH_PROXY: "1"
+      SQLITE_PATH: /data/demo.sqlite3
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - demo-7011-data:/data
+    restart: unless-stopped
+
+  demo-7012:
+    build: .
+    container_name: iframe-demo-7012
+    ports:
+      - "7012:7012"
+    env_file:
+      - .env.iframe.701x
+    environment:
+      DEMO_MODULE: iframe_client_7012_register_mfa
+      DEMO_PORT_7012: "7012"
+      DEMO_BIND: "0.0.0.0"
+      AUTH_API_BASE: http://host.docker.internal:8080
+      AUTH_PUBLIC_ORIGIN: http://localhost:8080
+      DEMO_AUTH_PROXY: "1"
+      SQLITE_PATH: /data/demo.sqlite3
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - demo-7012-data:/data
+    restart: unless-stopped
+
+volumes:
+  demo-7010-data:
+  demo-7011-data:
+  demo-7012-data:

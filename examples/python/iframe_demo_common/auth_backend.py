@@ -62,6 +62,17 @@ class AuthServiceClient:
     def logout(self, refresh_token: str) -> dict[str, Any]:
         return self._post_json("/auth/logout", {"refresh_token": refresh_token})
 
+    def exchange_embedded_session(self, code: str, client_id: str) -> dict[str, Any]:
+        """POST /oauth2/token — one-time code from new-tab / return_to sign-in."""
+        return self._post_json(
+            "/oauth2/token",
+            {
+                "grant_type": "embedded_session",
+                "code": code,
+                "client_id": client_id,
+            },
+        )
+
     def _post_json(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         r = self.session.post(
             f"{self.base_url}{path}",

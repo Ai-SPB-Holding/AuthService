@@ -1,0 +1,13 @@
+# Example logrotate(8) snippet for AuthService access logs (optional; the service also gzips hourly when ACCESS_LOG__GZIP_ROTATED_FILES=true).
+#
+# Install: copy to /etc/logrotate.d/authservice-access and set paths to match ACCESS_LOG__DIR.
+#
+# /var/log/authservice/access.* {
+#     daily
+#     rotate 14
+#     compress
+#     delaycompress
+#     missingok
+#     notifempty
+#     copytruncate
+# }

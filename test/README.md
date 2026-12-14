@@ -37,6 +37,20 @@ make -f Makefile.test security-down
 | `security-headers` | Curl checks on dashboard + backend `/health` |
 | `security-internal` | `wget` `/health` **inside** `backend` container |
 | `security-all` | Ordered: secrets → sast → deps → up → internal → headers → **admin-escalation probe** → dast → images |
+| `traffic-docker-test` | Compose + [`docker-compose.traffic-test.yml`](../deploy/docker/docker-compose.traffic-test.yml): migrations, `/health` must **not** change `SUM(ip_access_stats.total_requests)`, unique 404 paths **must** increase sum; access JSON logs under `/var/log/authservice` |
+| `traffic-docker-test-down` | `docker compose down` with the same override (cleanup after manual runs) |
+
+## Traffic control test (Docker)
+
+From repo root (`.env` required):
+
+```bash
+make -f Makefile.test traffic-docker-test
+```
+
+- Builds/starts **backend**, **postgres**, **redis**, **dashboard-ui** with a volume on the default access log path (`/app/var/log/authservice` in the backend image).
+- On success, stops the stack (remove with `TRAFFIC_TEST_NO_TEARDOWN=1` to keep containers for debugging).
+- If the stack was left up without teardown: `make -f Makefile.test traffic-docker-test-down`.
 
 ## URLs / DAST scope
 
@@ -58,7 +72,7 @@ Documented in [`test/config/targets.md`](config/targets.md). Default ZAP targets
 | `BACKEND_EXTERNAL_URL` | `http://127.0.0.1:8080` | Host-side checks / curl; `security-headers` expects **200** on `/.well-known/openid-configuration` (clear `OIDC__SERVER_METADATA_URL` or set `OIDC__METADATA_PROXY_FALLBACK=true` if upstream is down) |
 | `DASHBOARD_EXTERNAL_URL` | `http://127.0.0.1:5173` | Dashboard nginx on host |
 | `DOCKER_HOST_ADDR` | `host.docker.internal` | Target host from ZAP container |
-| `COMPOSE_FILE` | `$ROOT/docker-compose.yml` | Alternate compose file |
+| `COMPOSE_FILE` | `$ROOT/deploy/docker/docker-compose.yml` | Alternate compose file |
 | `SKIP_CARGO_AUDIT` | unset | Set to `1` to skip `cargo-audit` step |
 | `SECURITY_ESCALATION_SKIP` | unset | Set to `1` to skip DB seed + admin-escalation step inside `security-all` |
 | `AUTH__ADMIN_API_AUDIENCE` | (from `.env`) | Passed to the probe as `--admin-audience` (same as production dashboard tokens) |

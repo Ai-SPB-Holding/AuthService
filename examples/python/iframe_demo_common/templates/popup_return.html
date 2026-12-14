@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Completing sign-in…</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 28rem; margin: 3rem auto; padding: 0 1rem; }
+    .err { color: #b00020; }
+  </style>
+</head>
+<body>
+  <h1>Completing sign-in…</h1>
+  <p id="status">Reading session code…</p>
+  <p id="err" class="err" role="alert"></p>
+  <script>
+    (function () {
+      var exchangeUrl = {{ exchange_url | tojson }};
+      var statusEl = document.getElementById("status");
+      var errEl = document.getElementById("err");
+      var hash = (window.location.hash || "").replace(/^#/, "");
+      var params = new URLSearchParams(hash);
+      var code = params.get("embedded_session_code");
+      if (!code) {
+        statusEl.textContent = "";
+        errEl.textContent = "No embedded_session_code in URL. Close this tab and try “Sign in (new tab)” again.";
+        return;
+      }
+      fetch(exchangeUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code: code }),
+        credentials: "same-origin",
+      })
+        .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+        .then(function (res) {
+          if (res.ok && res.body.redirect) {
+            statusEl.textContent = "Signed in. Redirecting…";
+            if (window.opener && !window.opener.closed) {
+              try { window.opener.location.href = res.body.redirect; } catch (e) {}
+            }
+            window.location.href = res.body.redirect;
+            setTimeout(function () { try { window.close(); } catch (e) {} }, 800);
+            return;
+          }
+          errEl.textContent = res.body.error || "Exchange failed";
+          statusEl.textContent = "";
+        })
+        .catch(function (e) {
+          errEl.textContent = String(e);
+          statusEl.textContent = "";
+        });
+    })();
+  </script>
+</body>
+</html>

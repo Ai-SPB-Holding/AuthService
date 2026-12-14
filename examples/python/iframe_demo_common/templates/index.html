@@ -21,6 +21,8 @@
   data-auth-origin="{{ iframe_origin }}"
   data-client-id="{{ settings.oauth_client_id }}"
   data-callback-url="{{ url_for('auth_callback') }}"
+  data-exchange-code-url="{{ url_for('auth_exchange_code') }}"
+  data-popup-return-url="{{ popup_return_url }}"
 >
   <nav>
     <a href="{{ url_for('index') }}">Login</a>
@@ -42,6 +44,12 @@
     <strong>SDK demo:</strong> кнопки ниже отправляют <code>THEME_UPDATE</code> в iframe через SDK.
     Для переключения темы нужен <code>embedded_protocol_v2=true</code> у OAuth клиента.
   </p>
+  <p class="meta" style="background:#fde8e8;padding:0.75rem;border-radius:8px;font-size:0.85rem;">
+    <strong>Safari / блокировка cookie в iframe:</strong> используйте
+    <button type="button" id="btnNewTab" style="margin:0 0.25rem;">Sign in (new tab)</button>
+    — вход в отдельной вкладке (cookies first-party). В iframe: «Allow cookies» или откройте только
+    <code>http://localhost:{{ settings.listen_port }}</code> (не <code>127.0.0.1</code>).
+  </p>
   <div class="toolbar">
     <button id="btnDefaultTheme" type="button">Server default theme</button>
     <button id="btnCustomTheme" type="button">Client custom theme</button>
@@ -56,6 +64,8 @@
       var mount = document.getElementById("authMount");
       var authOrigin = String(pageData.authOrigin || "");
       var callbackUrl = String(pageData.callbackUrl || "");
+      var exchangeCodeUrl = String(pageData.exchangeCodeUrl || "");
+      var popupReturnUrl = String(pageData.popupReturnUrl || "");
       var clientId = String(pageData.clientId || "");
       // postMessage ev.origin is the iframe document origin; if the page was opened as
       // localhost but AUTH_PUBLIC_ORIGIN is 127.0.0.1 (or vice versa), a single-string allowlist drops AUTH_SUCCESS.
@@ -74,39 +84,73 @@
         }
       }
 
+      function finishLogin(payload) {
+        statusEl.textContent = "Saving session…";
+        fetch(callbackUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (body) {
+            if (body.redirect) {
+              window.location.href = body.redirect;
+            } else {
+              statusEl.textContent = body.error || "Unexpected response";
+            }
+          })
+          .catch(function (e) {
+            statusEl.textContent = "Callback failed: " + e;
+          });
+      }
+
+      function exchangeEmbeddedCode(code) {
+        statusEl.textContent = "Exchanging session code…";
+        fetch(exchangeCodeUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code: code }),
+          credentials: "same-origin",
+        })
+          .then(function (r) { return r.json(); })
+          .then(function (body) {
+            if (body.redirect) {
+              window.location.href = body.redirect;
+            } else {
+              statusEl.textContent = body.error || "Exchange failed";
+            }
+          })
+          .catch(function (e) {
+            statusEl.textContent = "Exchange failed: " + e;
+          });
+      }
+
       var sdk = window.EmbeddedAuthSdkDemo.createEmbeddedAuth({
         issuer: authOrigin,
         clientId: clientId,
+        returnTo: popupReturnUrl,
         allowedMessageOrigins: loopbackAuthOrigins(authOrigin),
         onReady: function () {
-          // if protocol v2 enabled on server, iframe responds INIT_ACK and accepts THEME_UPDATE.
           sdk.initHandshake();
         },
         onError: function (e) {
-          statusEl.textContent = "Auth error: " + (e.error || "unknown");
+          var msg = (e.error || "unknown") + (e.message ? ": " + e.message : "");
+          statusEl.textContent = "Auth error: " + msg;
+          if (/CSRF|cookie|COOKIE/i.test(msg)) {
+            statusEl.textContent += " — try “Sign in (new tab)”.";
+          }
         },
         onSuccess: function (tokens) {
-          if (!tokens || !tokens.access_token) return;
-          statusEl.textContent = "Saving session…";
-          fetch(callbackUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              access_token: tokens.access_token,
-              refresh_token: tokens.refresh_token || null,
-            }),
-          })
-            .then(function (r) { return r.json(); })
-            .then(function (body) {
-              if (body.redirect) {
-                window.location.href = body.redirect;
-              } else {
-                statusEl.textContent = "Unexpected response";
-              }
-            })
-            .catch(function (e) {
-              statusEl.textContent = "Callback failed: " + e;
-            });
+          if (!tokens) return;
+          if (tokens.embedded_session_code) {
+            exchangeEmbeddedCode(tokens.embedded_session_code);
+            return;
+          }
+          if (!tokens.access_token) return;
+          finishLogin({
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token || null,
+          });
         },
       });
 
@@ -139,6 +183,15 @@
       document.getElementById("btnCustomTheme").addEventListener("click", function () {
         sdk.updateTheme(customTheme);
         statusEl.textContent = "Sent THEME_UPDATE: client custom dark theme";
+      });
+
+      document.getElementById("btnNewTab").addEventListener("click", function () {
+        try {
+          sdk.openSignInInNewTab();
+          statusEl.textContent = "Opened sign-in in a new tab. Complete login there, then return here.";
+        } catch (e) {
+          statusEl.textContent = String(e);
+        }
       });
 
     })();

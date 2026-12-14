@@ -7,6 +7,7 @@ from urllib.parse import urlparse, urlunparse
 
 from flask import (
     Flask,
+    Response,
     jsonify,
     redirect,
     render_template,
@@ -14,7 +15,24 @@ from flask import (
     session,
     url_for,
 )
+import httpx
 import requests
+
+_HOP_BY_HOP = frozenset(
+    {
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailers",
+        "transfer-encoding",
+        "upgrade",
+    }
+)
+_PROXY_STRIP_RESPONSE = frozenset(
+    {"content-encoding", "content-length", "transfer-encoding", "connection"}
+)
 
 from iframe_demo_common.auth_backend import AuthServiceClient
 from iframe_demo_common.settings import DemoSettings
@@ -24,13 +42,18 @@ SESSION_KEY = "iframe_demo_sid"
 
 
 def browser_auth_origin(req, settings: DemoSettings) -> str:
-    """Use the same hostname as the parent page for the auth iframe URL.
+    """Origin used for the auth iframe and postMessage allowlist.
 
-    If the demo is opened at ``http://127.0.0.1:9999`` but ``AUTH_PUBLIC_ORIGIN`` is
-    ``http://localhost:8080``, the iframe becomes cross-site and browsers often block
-    ``SameSite=Lax`` CSRF cookies set inside the iframe — ``POST /api/register`` then
-    fails with ``CSRF_INVALID`` / missing cookie. Matching hostnames avoids that.
+    With ``use_auth_proxy``, the iframe loads ``/_auth/...`` on the demo host so
+    ``embedded_csrf`` cookies are first-party (avoids CSRF_INVALID in Docker/cross-port).
     """
+    if settings.use_auth_proxy:
+        host = (req.host or "").strip()
+        if not host:
+            host = f"127.0.0.1:{settings.listen_port}"
+        scheme = req.scheme or "http"
+        return f"{scheme}://{host}/_auth"
+
     cfg = urlparse(settings.auth_public_origin)
     parent_host = (req.host or "").split(":", 1)[0].lower()
     if cfg.hostname in ("localhost", "127.0.0.1") and parent_host in (
@@ -60,15 +83,112 @@ def create_app(settings: DemoSettings) -> Flask:
         session.permanent = True
         return sid
 
+    def _proxy_request_headers() -> dict[str, str]:
+        out: dict[str, str] = {}
+        for key, value in request.headers:
+            lk = key.lower()
+            if lk in ("host", "content-length") or lk in _HOP_BY_HOP:
+                continue
+            out[key] = value
+        host = (request.host or "").strip()
+        if host:
+            out["X-Forwarded-Host"] = host
+        scheme = (request.scheme or "http").strip()
+        if scheme:
+            out["X-Forwarded-Proto"] = scheme
+        return out
+
+    @app.route("/_auth/", defaults={"path": ""}, methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
+    @app.route("/_auth/<path:path>", methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"])
+    def auth_proxy(path: str):
+        """Same-origin reverse proxy to Auth Service (fixes embedded CSRF cookies in iframe)."""
+        if not settings.use_auth_proxy:
+            return jsonify({"error": "auth proxy disabled"}), 404
+        base = settings.auth_api_base.rstrip("/")
+        target = f"{base}/{path}" if path else f"{base}/"
+        if request.query_string:
+            target = f"{target}?{request.query_string.decode()}"
+        with httpx.Client(follow_redirects=False, timeout=60.0) as client:
+            upstream = client.request(
+                method=request.method,
+                url=target,
+                headers=_proxy_request_headers(),
+                content=request.get_data(),
+                cookies=dict(request.cookies),
+            )
+        resp = Response(upstream.content, upstream.status_code)
+        for k, v in upstream.headers.multi_items():
+            lk = k.lower()
+            if lk in _PROXY_STRIP_RESPONSE:
+                continue
+            if lk == "set-cookie":
+                resp.headers.add("Set-Cookie", v)
+            else:
+                resp.headers[k] = v
+        return resp
+
+    def _save_token_pair(sid: str, access: str, refresh: str) -> None:
+        email = None
+        sub = None
+        try:
+            info = auth.userinfo(access)
+            email = info.get("email")
+            sub = info.get("sub")
+        except requests.HTTPError:
+            pass
+        store.save_tokens(
+            sid,
+            settings.client_label,
+            email,
+            sub,
+            access,
+            refresh if isinstance(refresh, str) else "",
+        )
+
     @app.route("/")
     def index():
         iframe_origin = browser_auth_origin(request, settings)
+        popup_return_url = url_for("auth_popup_return", _external=True)
         return render_template(
             "index.html",
             settings=settings,
             iframe_origin=iframe_origin,
             iframe_src=f"{iframe_origin}/embedded-login?client_id={settings.oauth_client_id}",
+            popup_return_url=popup_return_url,
         )
+
+    @app.route("/auth/popup-return")
+    def auth_popup_return():
+        """Safari / ITP: top-level tab after embedded-login `return_to` redirect."""
+        return render_template(
+            "popup_return.html",
+            settings=settings,
+            exchange_url=url_for("auth_exchange_code"),
+        )
+
+    @app.route("/auth/exchange-code", methods=["POST"])
+    def auth_exchange_code():
+        data = request.get_json(force=True, silent=True) or {}
+        code = (data.get("code") or "").strip()
+        if not code:
+            return jsonify({"ok": False, "error": "missing code"}), 400
+        try:
+            out = auth.exchange_embedded_session(code, settings.oauth_client_id)
+        except requests.HTTPError as e:
+            msg = str(e)
+            if e.response is not None:
+                try:
+                    body = e.response.json()
+                    msg = body.get("error") or body.get("message") or msg
+                except Exception:
+                    pass
+            return jsonify({"ok": False, "error": msg}), 400
+        access = out.get("access_token")
+        if not access:
+            return jsonify({"ok": False, "error": "no access_token in response"}), 400
+        sid = client_session_id()
+        _save_token_pair(sid, access, out.get("refresh_token") or "")
+        return jsonify({"ok": True, "redirect": url_for("profile")})
 
     @app.route("/register", methods=["GET", "POST"])
     def register():
@@ -121,22 +241,7 @@ def create_app(settings: DemoSettings) -> Flask:
         refresh = data.get("refresh_token") or ""
         if not access:
             return jsonify({"ok": False, "error": "missing access_token"}), 400
-        email = None
-        sub = None
-        try:
-            info = auth.userinfo(access)
-            email = info.get("email")
-            sub = info.get("sub")
-        except requests.HTTPError:
-            pass
-        store.save_tokens(
-            sid,
-            settings.client_label,
-            email,
-            sub,
-            access,
-            refresh if isinstance(refresh, str) else "",
-        )
+        _save_token_pair(sid, access, refresh if isinstance(refresh, str) else "")
         return jsonify({"ok": True, "redirect": url_for("profile")})
 
     @app.route("/profile")

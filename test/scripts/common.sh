@@ -7,7 +7,8 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
 AUTH_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)"
 export AUTH_ROOT
 
-export COMPOSE_FILE="${COMPOSE_FILE:-$AUTH_ROOT/docker-compose.yml}"
+export COMPOSE_FILE="${COMPOSE_FILE:-$AUTH_ROOT/deploy/docker/docker-compose.yml}"
+export COMPOSE_DIR="${COMPOSE_DIR:-$AUTH_ROOT/deploy/docker}"
 export COMPOSE="${COMPOSE:-docker compose}"
 
 export BACKEND_EXTERNAL_URL="${BACKEND_EXTERNAL_URL:-http://127.0.0.1:8080}"

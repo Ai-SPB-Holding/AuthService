@@ -1,0 +1,102 @@
+# Development stack: AuthService backend with hot reload (cargo watch) + deps.
+#
+# Usage (from the repo root, any CWD is fine):
+#   make -f Makefile.docker dev        # backend + postgres + redis (+ migrations)
+#   make -f Makefile.docker dev-ui     # same + Vite dev server for the admin dashboard
+#   make -f Makefile.docker dev-logs   # tail backend logs
+#   make -f Makefile.docker dev-down   # stop
+#
+# URLs:
+#   http://localhost:8080   Auth API (hot reload)
+#   http://localhost:5174   Admin dashboard (Vite dev server, only with dev-ui)
+#
+# The backend container reuses the repo `.env` (mounted at /app/.env), so
+# `PUT /admin/settings` writes to the developer's .env, exactly like a local run.
+name: authservice-dev
+
+services:
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile.dev
+    container_name: auth-backend-dev
+    ports:
+      - "8080:8080"
+    env_file:
+      - ../../.env
+    environment:
+      # Compose network overrides the localhost URLs from .env.
+      DATABASE__URL: postgres://auth:auth@postgres:5432/auth
+      REDIS__URL: redis://redis:6379
+      RUST_LOG: ${RUST_LOG:-info,auth_service=debug,tower_http=info}
+      # Reload on source change; keep the build cache in a named volume.
+      CARGO_TARGET_DIR: /app/target-dev
+    volumes:
+      - ../../backend:/app
+      - ../../.env:/app/.env
+      - cargo_registry:/usr/local/cargo/registry
+      - backend_target_dev:/app/target-dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 600s
+    restart: unless-stopped
+
+  dashboard-ui:
+    image: node:22-alpine
+    container_name: auth-dashboard-dev
+    working_dir: /app
+    profiles: ["ui"]
+    command: sh -c "npm ci --no-audit --no-fund && npm run dev -- --host 0.0.0.0 --port 5174"
+    environment:
+      VITE_API_BASE_URL: http://localhost:8080
+      VITE_SSE_URL: http://localhost:8080/events
+      VITE_APP_NAME: Auth Admin (dev)
+      CHOKIDAR_USEPOLLING: "true"
+    ports:
+      - "5174:5174"
+    volumes:
+      - ../../dashboard-ui:/app
+      - dashboard_node_modules:/app/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16
+    container_name: auth-postgres-dev
+    environment:
+      POSTGRES_USER: auth
+      POSTGRES_PASSWORD: auth
+      POSTGRES_DB: auth
+    ports:
+      - "5435:5432"
+    volumes:
+      - pgdata_dev:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U auth -d auth -p 5432"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    container_name: auth-redis-dev
+    ports:
+      - "6380:6379"
+    restart: unless-stopped
+
+volumes:
+  pgdata_dev:
+  cargo_registry:
+  backend_target_dev:
+  dashboard_node_modules:
