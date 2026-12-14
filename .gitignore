@@ -49,3 +49,6 @@ test/reports/
 
 dist/
 tmp/
+# Default access logs (ACCESS_LOG__DIR default: var/log/authservice under cwd)
+var/
+.release/

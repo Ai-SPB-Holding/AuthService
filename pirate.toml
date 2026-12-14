@@ -1,0 +1,111 @@
+[project]
+name = "AuthService"
+version = "0.1.4"
+deploy_project_id = "p-a13f8b3ca7ab48d9ac9b341e9387722e"
+env_path = "./.env.prod"
+env_link = ".release/.env"
+
+[runtime]
+type = "node"
+version = "1.88"
+
+[build]
+cmd = "make -f Makefile.build build-linux LINUX_ARCH=${LINUX_ARCH=amd64|arm64} && rm -rf .release && cp -a dist/authservice-linux-${LINUX_ARCH=amd64|arm64}/. .release/"
+output_path = ".release"
+output_paths = []
+
+[test]
+cmd = "cd backend && cargo test"
+output_path = ""
+output_paths = []
+
+[start]
+cmd = "cd .release && ./run.sh start"
+output_path = ""
+output_paths = []
+
+[stop]
+cmd = "cd .release && ./run.sh stop"
+output_path = ""
+output_paths = []
+
+[update]
+cmd = "cd .release && test -x ./run.sh && ./run.sh migrate || true"
+output_path = ".release"
+output_paths = []
+strategy = "merge"
+carry_paths = [".release/.env"]
+carry_overwrite = false
+
+[update.shared]
+paths = ["data"]
+link_into_release = [".release/data:data"]
+
+[services]
+postgres = true
+redis = true
+mysql = false
+mongodb = false
+minio = false
+meilisearch = false
+
+[services.api]
+type = "http"
+port = 8880
+source = ""
+confidence = 1.0
+
+[proxy]
+type = "nginx"
+port = 3000
+domain = "auth.ai-spbholding.ru"
+enabled = true
+backend = "nginx"
+nginx_conf_path = "./pirate-nginx-snippet.conf"
+nginx_auto_apply = true
+
+[network]
+mode = "wan"
+
+[network.access]
+allowed_ips = []
+public = true
+domain = "auth.ai-spbholding.ru"
+domains = [
+    "aauth.ai-spbholding.ru",
+    "dauth.ai-spbholding.ru",
+]
+
+[network.tls]
+https = true
+provider = "letsencrypt"
+email = "IgorMikhailets@24ai-spbconsult.ru"
+auto_renew = true
+
+[network.firewall]
+managed = false
+open_ports = []
+
+[process]
+manager = ""
+restart = ""
+cpu_limit_percent = 0
+memory_limit_mb = 0
+
+[docker]
+enabled = false
+
+[env]
+
+[health]
+kind = "http"
+path = "/health"
+port = 3000
+timeout_ms = 5000
+
+[antiddos]
+enabled = false
+aggressive = false
+rate_limit_rps = 0.0
+burst = 0
+max_connections_per_ip = 0

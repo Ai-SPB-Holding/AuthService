@@ -1,0 +1,13 @@
+.git/
+.gitignore
+backend/target/
+backend/target-release/
+backend/target-release-linux-*/
+dashboard-ui/node_modules/
+dashboard-ui/dist/
+dist/
+.env
+.env.local
+*.log
+*.swp
+.DS_Store

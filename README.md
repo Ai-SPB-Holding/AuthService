@@ -18,8 +18,10 @@ Production-oriented Auth/IAM service with Axum + SQLx + Redis and OIDC-compatibl
 
 ## Examples
 
+- Index: [examples/README.md](examples/README.md)
 - Python CLI: [examples/python/auth_via_example.py](examples/python/auth_via_example.py)
 - Local **iframe login** demos (Flask + SQLite): [examples/python/README_iframe_demo.md](examples/python/README_iframe_demo.md)
+- **Dev portal** + demo on port **7013**: [examples/python/README_dev_portal_7013.md](examples/python/README_dev_portal_7013.md)
 
 ## Implemented API
 
@@ -71,7 +73,7 @@ Production-oriented Auth/IAM service with Axum + SQLx + Redis and OIDC-compatibl
 - `DATABASE__URL`, `REDIS__URL`, `SERVER__ISSUER`
 - `CORS__ALLOWED_ORIGINS` (comma-separated) for the dashboard origin in dev/prod
 - `OIDC__KEYCLOAK_*`, `OIDC__REDIRECT_URL` (legacy/integrations), `OIDC__SERVER_METADATA_URL` (optional proxy)
-- `OIDC__LOGIN_URL` (optional) for unauthenticated browser `/authorize`
+- `OIDC__LOGIN_URL` (optional) for unauthenticated browser `/authorize` — e.g. `https://auth.example.com/oidc-login` (`GET /oidc-login` hosted login form; sets `idp_session` via `POST /auth/login`)
 - Optional: `METRICS__BYPASS_TOKEN` to protect `/metrics`
 - Dashboard: `VITE_SET_IDP_SESSION=true` + `AUTH__COOKIE_SECRET` to receive `idp_session` for `/authorize` in the same browser
 

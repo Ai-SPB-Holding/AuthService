@@ -51,18 +51,37 @@ build-frontend:
 	cd dashboard-ui && npm ci
 	cd dashboard-ui && VITE_API_BASE_URL="$(VITE_API_BASE_URL)" VITE_SSE_URL="$(VITE_SSE_URL)" VITE_APP_NAME="$(VITE_APP_NAME)" npm run build
 
-package: clean build-backend build-frontend
-	mkdir -p "$(PKG_DIR)/bin" "$(PKG_DIR)/frontend" "$(PKG_DIR)/config" "$(PKG_DIR)/scripts"
+build-frontend-dev-portal:
+	cd dashboard-ui && npm ci
+	cd dashboard-ui && VITE_DEV_PORTAL=true VITE_API_BASE_URL="/api" VITE_APP_NAME="Auth Dev Portal" \
+		VITE_DEV_PORTAL_HOST="dauth.ai-spbholding.ru" \
+		VITE_ISSUER_URL="https://auth.24ai-spbconsult.ru" \
+		VITE_OAUTH_BASE_URL="https://dauth.ai-spbholding.ru" \
+		npm run build
+	cp dashboard-ui/dist-dev-portal/index-dev-portal.html dashboard-ui/dist-dev-portal/index.html
+
+build-frontend-tenant-manager:
+	cd dashboard-ui && npm ci
+	cd dashboard-ui && VITE_TENANT_MANAGER=true VITE_API_BASE_URL="/api" VITE_APP_NAME="Tenant Manager" \
+		npm run build
+	cp dashboard-ui/dist-tenant-manager/index-tenant-manager.html dashboard-ui/dist-tenant-manager/index.html
+
+package: clean build-backend build-frontend build-frontend-dev-portal build-frontend-tenant-manager
+	mkdir -p "$(PKG_DIR)/bin" "$(PKG_DIR)/frontend" "$(PKG_DIR)/frontend-dev-portal" "$(PKG_DIR)/frontend-tenant-manager" "$(PKG_DIR)/config" "$(PKG_DIR)/scripts"
 	cp "backend/target-release/release/auth_service" "$(PKG_DIR)/bin/auth_service"
 	cp -R "backend/migrations" "$(PKG_DIR)/migrations"
 	cp -R "dashboard-ui/dist/." "$(PKG_DIR)/frontend/"
+	cp -R "dashboard-ui/dist-dev-portal/." "$(PKG_DIR)/frontend-dev-portal/"
+	cp -R "dashboard-ui/dist-tenant-manager/." "$(PKG_DIR)/frontend-tenant-manager/"
 	cp "dashboard-ui/nginx/default.conf" "$(PKG_DIR)/config/nginx.conf"
 	cp ".env.example" "$(PKG_DIR)/.env.example"
 	cp "Makefile.release" "$(PKG_DIR)/Makefile"
 	cp "run.sh" "$(PKG_DIR)/run.sh"
 	cp "init-env.sh" "$(PKG_DIR)/init-env.sh"
-	cp "scripts/server-check.sh" "$(PKG_DIR)/scripts/server-check.sh"
-	chmod +x "$(PKG_DIR)/run.sh" "$(PKG_DIR)/init-env.sh" "$(PKG_DIR)/scripts/server-check.sh"
+	cp -R "scripts/server-check.sh" "scripts/deploy-update.sh" "scripts/lib" "$(PKG_DIR)/scripts/"
+	chmod +x "$(PKG_DIR)/run.sh" "$(PKG_DIR)/init-env.sh" \
+		"$(PKG_DIR)/scripts/server-check.sh" \
+		"$(PKG_DIR)/scripts/deploy-update.sh"
 
 archive: package
 	tar -C "$(DIST_DIR)" -czf "$(DIST_DIR)/$(PKG_NAME).tar.gz" "$(PKG_NAME)"
@@ -70,18 +89,22 @@ archive: package
 build: archive
 
 package-linux: PKG_NAME := $(APP_NAME)-linux-$(LINUX_ARCH)
-package-linux: clean build-backend-linux build-frontend
-	mkdir -p "$(PKG_DIR)/bin" "$(PKG_DIR)/frontend" "$(PKG_DIR)/config" "$(PKG_DIR)/scripts"
+package-linux: clean build-backend-linux build-frontend build-frontend-dev-portal build-frontend-tenant-manager
+	mkdir -p "$(PKG_DIR)/bin" "$(PKG_DIR)/frontend" "$(PKG_DIR)/frontend-dev-portal" "$(PKG_DIR)/frontend-tenant-manager" "$(PKG_DIR)/config" "$(PKG_DIR)/scripts"
 	cp "backend/target-release-linux-$(LINUX_ARCH)/release/auth_service" "$(PKG_DIR)/bin/auth_service"
 	cp -R "backend/migrations" "$(PKG_DIR)/migrations"
 	cp -R "dashboard-ui/dist/." "$(PKG_DIR)/frontend/"
+	cp -R "dashboard-ui/dist-dev-portal/." "$(PKG_DIR)/frontend-dev-portal/"
+	cp -R "dashboard-ui/dist-tenant-manager/." "$(PKG_DIR)/frontend-tenant-manager/"
 	cp "dashboard-ui/nginx/default.conf" "$(PKG_DIR)/config/nginx.conf"
 	cp ".env.example" "$(PKG_DIR)/.env.example"
 	cp "Makefile.release" "$(PKG_DIR)/Makefile"
 	cp "run.sh" "$(PKG_DIR)/run.sh"
 	cp "init-env.sh" "$(PKG_DIR)/init-env.sh"
-	cp "scripts/server-check.sh" "$(PKG_DIR)/scripts/server-check.sh"
-	chmod +x "$(PKG_DIR)/run.sh" "$(PKG_DIR)/init-env.sh" "$(PKG_DIR)/scripts/server-check.sh"
+	cp -R "scripts/server-check.sh" "scripts/deploy-update.sh" "scripts/lib" "$(PKG_DIR)/scripts/"
+	chmod +x "$(PKG_DIR)/run.sh" "$(PKG_DIR)/init-env.sh" \
+		"$(PKG_DIR)/scripts/server-check.sh" \
+		"$(PKG_DIR)/scripts/deploy-update.sh"
 
 archive-linux: PKG_NAME := $(APP_NAME)-linux-$(LINUX_ARCH)
 archive-linux: package-linux

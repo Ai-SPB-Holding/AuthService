@@ -5,13 +5,16 @@ TEST_SH := sh test/scripts
 
 .PHONY: help security-up security-down security-secrets security-sast security-deps \
 	security-images security-dast security-headers security-internal security-admin-escalation \
-	security-all
+	security-all traffic-docker-test traffic-docker-test-down
 
 help:
 	@echo "Security test targets (run from repo root):"
 	@echo "  make -f Makefile.test security-all      # full pipeline (static + docker + RBAC probe + scanners)"
 	@echo "  make -f Makefile.test security-up       # compose up + migrate + wait for health"
 	@echo "  make -f Makefile.test security-down     # compose down"
+	@echo "  make -f Makefile.test traffic-docker-test  # compose + migrate + IP stats + access log checks"
+	@echo "    (optional TRAFFIC_TEST_NO_TEARDOWN=1 to keep containers)"
+	@echo "  make -f Makefile.test traffic-docker-test-down  # down with traffic-test compose override"
 	@echo "  make -f Makefile.test security-secrets  # gitleaks"
 	@echo "  make -f Makefile.test security-sast     # semgrep (ERROR severity gate)"
 	@echo "  make -f Makefile.test security-deps     # npm audit + cargo audit (High/Critical)"
@@ -26,6 +29,12 @@ security-up:
 
 security-down:
 	@$(TEST_SH)/security-down.sh
+
+traffic-docker-test:
+	@$(TEST_SH)/traffic-docker-test.sh
+
+traffic-docker-test-down:
+	@$(TEST_SH)/traffic-docker-test-down.sh
 
 security-secrets:
 	@$(TEST_SH)/run-gitleaks.sh
