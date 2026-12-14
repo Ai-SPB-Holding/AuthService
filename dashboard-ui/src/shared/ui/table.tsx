@@ -38,12 +38,15 @@ export function DataTable<T extends { id: string }>({
   }
 
   return (
-    <div className="overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800">
+    <div className="overflow-x-auto overscroll-x-contain rounded-xl border border-slate-200 dark:border-slate-800 [-webkit-overflow-scrolling:touch]">
       <table className="min-w-full text-sm">
         <thead className="bg-slate-100 dark:bg-slate-800/70">
           <tr>
             {columns.map((column) => (
-              <th key={String(column.key)} className="px-4 py-3 text-left font-medium text-slate-600 dark:text-slate-200">
+              <th
+                key={String(column.key)}
+                className="whitespace-nowrap px-3 py-2.5 text-left font-medium text-slate-600 sm:px-4 sm:py-3 dark:text-slate-200"
+              >
                 {column.titleContent ?? column.title}
               </th>
             ))}
@@ -53,7 +56,7 @@ export function DataTable<T extends { id: string }>({
           {data.map((row) => (
             <tr key={row.id} className="border-t border-slate-200 hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/60">
               {columns.map((column) => (
-                <td key={String(column.key)} className="px-4 py-3">
+                <td key={String(column.key)} className="px-3 py-2.5 sm:px-4 sm:py-3">
                   {column.render ? column.render(row) : formatCellValue(row, column.key)}
                 </td>
               ))}

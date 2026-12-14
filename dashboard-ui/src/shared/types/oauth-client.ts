@@ -1,8 +1,10 @@
 /** Row from `GET /admin/clients` / `GET /admin/clients/:id`. */
 export type OAuthClientRow = {
   id: string;
-  /** Organization this OAuth client belongs to; use when filtering for a specific user. */
+  /** Home / owning tenant for this OAuth client. */
   tenant_id: string;
+  /** Tenants allowed to authorize (includes home). Global admin can extend this list. */
+  allowed_tenant_ids?: string[];
   client_id: string;
   client_type?: "public" | "confidential";
   client_secret_masked: string;

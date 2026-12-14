@@ -1,4 +1,7 @@
-COMPOSE := docker compose -f docker-compose.yml
+# Compose file lives in deploy/docker/; resolve it relative to this Makefile
+# so targets work from any working directory.
+ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+COMPOSE := docker compose -f $(ROOT)/deploy/docker/docker-compose.yml
 API_URL ?= http://localhost:8080
 TENANT_ID ?=
 # Required for `user-add` — JWT from dashboard login (or admin) with `aud` = AUTH__ADMIN_API_AUDIENCE and `admin` role
@@ -76,8 +79,8 @@ check-tenant:
 
 # Password login + POST /2fa/setup + /2fa/verify (stdlib Python). Run from repository root. Optional USER_ID: assert JWT sub after login.
 user-2fa-init: check-tenant check-email check-password
-	@sh scripts/2fa-enroll.sh --api-url "$(API_URL)" --tenant-id "$(TENANT_ID)" --email "$(EMAIL)" --password "$(PASSWORD)" --audience "$(AUDIENCE)" $(if $(USER_ID),--expect-user-id "$(USER_ID)",)
+	@sh $(ROOT)/scripts/2fa-enroll.sh --api-url "$(API_URL)" --tenant-id "$(TENANT_ID)" --email "$(EMAIL)" --password "$(PASSWORD)" --audience "$(AUDIENCE)" $(if $(USER_ID),--expect-user-id "$(USER_ID)",)
 
 # Interactive (paths resolved via scripts/2fa-menu.sh; run from repo root). See scripts/2fa-menu.sh
 user-2fa-menu:
-	@sh scripts/2fa-menu.sh
+	@sh $(ROOT)/scripts/2fa-menu.sh

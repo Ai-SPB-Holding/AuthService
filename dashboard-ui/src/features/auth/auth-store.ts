@@ -45,6 +45,8 @@ type AuthStore = {
   accessLevel: DashboardAccess;
   /** Set when `sub` is in deployment admin allowlist — lists/metrics span all tenants. */
   isDeploymentGlobalAdmin: boolean;
+  /** Global TOTP for dashboard login (from `/admin/session`). */
+  totpEnabled: boolean;
   login: (payload: LoginPayload) => Promise<LoginFlowResult>;
   /** After TOTP enrollment verification (enrollment bearer returns tokens in `/2fa/verify`). */
   finishLoginWithTokens: (tokens: AuthTokens, audience: string) => Promise<void>;
@@ -52,6 +54,7 @@ type AuthStore = {
   logout: () => Promise<void>;
   bootstrap: () => Promise<void>;
   loadAdminSession: () => Promise<void>;
+  setTotpEnabled: (enabled: boolean) => void;
   setRoles: (roles: string[]) => void;
 };
 
@@ -90,25 +93,27 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   sessionLoaded: false,
   accessLevel: null,
   isDeploymentGlobalAdmin: false,
+  totpEnabled: false,
 
   loadAdminSession: async () => {
     const token = get().accessToken;
     if (!token) {
-      set({ sessionLoaded: true, accessLevel: null, isDeploymentGlobalAdmin: false });
+      set({ sessionLoaded: true, accessLevel: null, isDeploymentGlobalAdmin: false, totpEnabled: false });
       return;
     }
     try {
       const data = await fetchAdminSessionRequest(token);
       const global = Boolean(data.is_deployment_global_admin);
+      const totpEnabled = Boolean(data.totp_enabled);
       if (data.is_admin) {
-        set({ accessLevel: "admin", sessionLoaded: true, isDeploymentGlobalAdmin: global });
+        set({ accessLevel: "admin", sessionLoaded: true, isDeploymentGlobalAdmin: global, totpEnabled });
       } else if (data.is_client_settings_member) {
-        set({ accessLevel: "client_settings", sessionLoaded: true, isDeploymentGlobalAdmin: global });
+        set({ accessLevel: "client_settings", sessionLoaded: true, isDeploymentGlobalAdmin: global, totpEnabled });
       } else {
-        set({ accessLevel: null, sessionLoaded: true, isDeploymentGlobalAdmin: false });
+        set({ accessLevel: null, sessionLoaded: true, isDeploymentGlobalAdmin: false, totpEnabled: false });
       }
     } catch {
-      set({ accessLevel: null, sessionLoaded: true, isDeploymentGlobalAdmin: false });
+      set({ accessLevel: null, sessionLoaded: true, isDeploymentGlobalAdmin: false, totpEnabled: false });
     }
   },
 
@@ -165,6 +170,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         sessionLoaded: true,
         accessLevel: null,
         isDeploymentGlobalAdmin: false,
+        totpEnabled: false,
       });
       clearAuthSession();
       throw err;
@@ -187,7 +193,6 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       audience,
       roles: rolesFromAccessToken(tokens.access_token),
       isAuthenticated: true,
-      sessionLoaded: false,
     });
     writeAuthSession(newRefresh, audience);
     await get().loadAdminSession();
@@ -213,6 +218,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       sessionLoaded: true,
       accessLevel: null,
       isDeploymentGlobalAdmin: false,
+      totpEnabled: false,
     });
   },
 
@@ -233,7 +239,7 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
           await get().logout();
         }
       } else {
-        set({ isAuthenticated: false, accessToken: null, roles: [], sessionLoaded: true, accessLevel: null, isDeploymentGlobalAdmin: false });
+        set({ isAuthenticated: false, accessToken: null, roles: [], sessionLoaded: true, accessLevel: null, isDeploymentGlobalAdmin: false, totpEnabled: false });
       }
       set({ isBootstrapping: false });
     })().finally(() => {
@@ -241,6 +247,8 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     });
     return bootstrapPromise;
   },
+
+  setTotpEnabled: (enabled) => set({ totpEnabled: enabled }),
 
   setRoles: (roles) => set({ roles }),
 }));

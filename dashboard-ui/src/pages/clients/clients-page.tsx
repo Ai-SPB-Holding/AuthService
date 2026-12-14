@@ -1,27 +1,47 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { useFieldArray, useForm, useWatch } from "react-hook-form";
+import { useTranslation } from "react-i18next";
 
 import { env } from "@/shared/config/env";
+import { useAuthStore } from "@/features/auth/auth-store";
 
 import {
   useClientsQuery,
   useCreateClientMutation,
   useDeleteClientMutation,
   useGenerateClientIdMutation,
+  useImportClientsMutation,
   useUpdateClientMutation,
+  exportClient,
+  exportClients,
 } from "@/features/clients/use-clients-query";
+import {
+  createDevPortalKeyForClient,
+  type CreateDevPortalKeyResponse,
+} from "@/features/dev-portal/dev-portal-admin-api";
+import {
+  downloadJsonFile,
+  exportFilename,
+  parseClientExportFile,
+} from "@/features/clients/client-export-utils";
+import type { ClientExportEntry, ImportClientsResponse } from "@/shared/types/client-export";
 import { useServiceSettingsQuery } from "@/features/settings/use-settings-query";
+import { useTenantsQuery } from "@/features/tenants/use-tenants-query";
 import { getErrorMessage } from "@/shared/api/api-error";
 import type { MfaPolicy } from "@/features/clients/clients-api";
+import { setClientTenants } from "@/features/clients/clients-api";
 import type { OAuthClientRow } from "@/shared/types/oauth-client";
 import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/input";
 import { Modal } from "@/shared/ui/modal";
 import { DataTable } from "@/shared/ui/table";
 import { EmptyState, InlineError, ListSkeleton } from "@/shared/ui/status-blocks";
+import { SUPPORTED_LOCALES } from "@/features/i18n/locale-config";
 
 type ClientForm = {
   client_id?: string;
+  /** Empty = auto-create tenant (global admin) or admin token tenant. */
+  tenant_id: string;
   client_type: "public" | "confidential";
   redirect_urls: { value: string }[];
   scope_flags: {
@@ -30,6 +50,10 @@ type ClientForm = {
     email: boolean;
     read: boolean;
     write: boolean;
+    users_read: boolean;
+    users_write: boolean;
+    users_delete: boolean;
+    users_manage: boolean;
   };
   allow_user_registration: boolean;
   mfa_policy: MfaPolicy;
@@ -41,6 +65,10 @@ type ClientForm = {
   embedded_protocol_v2: boolean;
   /** Whitelisted design tokens JSON (`{ "v": 1, ... }`); leave empty to use defaults */
   embedded_ui_theme_json: string;
+  /** Default embedded login locale (stored in embedded_ui_theme.locale) */
+  embedded_locale: string;
+  /** Show language switcher on embedded login (embedded_ui_theme.show_locale_switcher) */
+  embedded_show_locale_switcher: boolean;
   /** Empty = use server default (`AUTH__ACCESS_TTL_SECONDS`). */
   access_ttl_seconds: string;
   /** Empty = use server default (`AUTH__REFRESH_TTL_SECONDS`). */
@@ -54,6 +82,10 @@ const AUTH_SCOPE_OPTIONS: Array<{ key: keyof ClientForm["scope_flags"]; label: s
   { key: "email", label: "email" },
   { key: "read", label: "read" },
   { key: "write", label: "write" },
+  { key: "users_read", label: "users.read (SDK list/get)" },
+  { key: "users_write", label: "users.write (SDK create/update/roles)" },
+  { key: "users_delete", label: "users.delete (SDK delete)" },
+  { key: "users_manage", label: "users.manage (all user admin)" },
 ];
 
 function scopesToFlags(scopes: string): ClientForm["scope_flags"] {
@@ -64,11 +96,29 @@ function scopesToFlags(scopes: string): ClientForm["scope_flags"] {
     email: s.has("email"),
     read: s.has("read"),
     write: s.has("write"),
+    users_read: s.has("users.read"),
+    users_write: s.has("users.write"),
+    users_delete: s.has("users.delete"),
+    users_manage: s.has("users.manage"),
   };
 }
 
 function flagsToScopes(flags: ClientForm["scope_flags"]): string {
-  return AUTH_SCOPE_OPTIONS.filter((s) => flags[s.key]).map((s) => s.key).join(" ");
+  const map: Record<keyof ClientForm["scope_flags"], string> = {
+    openid: "openid",
+    profile: "profile",
+    email: "email",
+    read: "read",
+    write: "write",
+    users_read: "users.read",
+    users_write: "users.write",
+    users_delete: "users.delete",
+    users_manage: "users.manage",
+  };
+  return (Object.keys(map) as Array<keyof ClientForm["scope_flags"]>)
+    .filter((k) => flags[k])
+    .map((k) => map[k])
+    .join(" ");
 }
 
 const defaultSchema = () => [
@@ -78,6 +128,7 @@ const defaultSchema = () => [
 
 const CLIENT_FORM_DEFAULTS: Required<ClientForm> = {
   client_id: "",
+  tenant_id: "",
   client_type: "public",
   redirect_urls: [{ value: "" }],
   scope_flags: scopesToFlags("openid profile email"),
@@ -89,6 +140,8 @@ const CLIENT_FORM_DEFAULTS: Required<ClientForm> = {
   embedded_parent_origins: [{ value: "" }],
   embedded_protocol_v2: false,
   embedded_ui_theme_json: "",
+  embedded_locale: "",
+  embedded_show_locale_switcher: true,
   access_ttl_seconds: "",
   refresh_ttl_seconds: "",
   user_schema: defaultSchema(),
@@ -98,6 +151,44 @@ function parseMfaPolicy(v: string | undefined): MfaPolicy {
   const s = (v ?? "off").toLowerCase();
   if (s === "optional" || s === "required" || s === "off") return s;
   return "off";
+}
+
+function embeddedPrefsFromTheme(theme: unknown): { locale: string; showSwitcher: boolean } {
+  if (theme && typeof theme === "object" && !Array.isArray(theme)) {
+    const o = theme as Record<string, unknown>;
+    return {
+      locale: typeof o.locale === "string" ? o.locale : "",
+      showSwitcher: typeof o.show_locale_switcher === "boolean" ? o.show_locale_switcher : true,
+    };
+  }
+  return { locale: "", showSwitcher: true };
+}
+
+function themeJsonWithoutLocalePrefs(theme: unknown): object | null {
+  if (theme == null || typeof theme !== "object" || Array.isArray(theme)) return null;
+  const copy = { ...(theme as Record<string, unknown>) };
+  delete copy.locale;
+  delete copy.show_locale_switcher;
+  return Object.keys(copy).length > 0 ? copy : null;
+}
+
+function mergeEmbeddedUiTheme(
+  themeJson: string,
+  locale: string,
+  showSwitcher: boolean,
+): object | undefined {
+  let base: Record<string, unknown> = {};
+  const trimmed = themeJson.trim();
+  if (trimmed) {
+    base = JSON.parse(trimmed) as Record<string, unknown>;
+  }
+  const loc = locale.trim();
+  if (loc) base.locale = loc;
+  else delete base.locale;
+  base.show_locale_switcher = showSwitcher;
+  if (Object.keys(base).length === 0) return undefined;
+  if (base.v == null) base.v = 1;
+  return base;
 }
 
 function normalizeUris(v: unknown): string[] {
@@ -157,6 +248,7 @@ function embeddedPostMessageListenerSnippet(): string {
 }
 
 function EmbeddedEmbedPanel({ clientId }: { clientId: string }) {
+  const { t } = useTranslation("admin");
   const iframe = embeddedIframeHtml(clientId);
   const listener = embeddedPostMessageListenerSnippet();
   const origin = authServiceOrigin();
@@ -170,14 +262,14 @@ function EmbeddedEmbedPanel({ clientId }: { clientId: string }) {
   }
   return (
     <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700">
-      <p className="text-xs font-medium text-slate-600 dark:text-slate-400">Frontend embed</p>
+      <p className="text-xs font-medium text-slate-600 dark:text-slate-400">{t("clients.frontendEmbed")}</p>
       <p className="text-xs text-slate-500 dark:text-slate-400">
         Requires <strong>Embedded iframe login</strong> on + <strong>Parent origins</strong> listing this API origin (
         <code className="text-xs">{origin}</code>) and every URL where the iframe is shown. The <strong>Register</strong> tab
         appears only if <strong>Allow user registration</strong> is enabled; registration completes after email code
         verification inside the iframe.
       </p>
-      <label className="block text-xs text-slate-500">iframe HTML</label>
+      <label className="block text-xs text-slate-500">{t("clients.iframeHtml")}</label>
       <textarea
         readOnly
         className="min-h-[100px] w-full rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -189,9 +281,9 @@ function EmbeddedEmbedPanel({ clientId }: { clientId: string }) {
         className="text-xs"
         onClick={() => void navigator.clipboard.writeText(iframe)}
       >
-        Copy iframe HTML
+        {t("clients.copyIframeHtml")}
       </Button>
-      <label className="mt-2 block text-xs text-slate-500">Parent page: postMessage listener</label>
+      <label className="mt-2 block text-xs text-slate-500">{t("clients.parentPageListener")}</label>
       <textarea
         readOnly
         className="min-h-[160px] w-full rounded-md border border-slate-300 bg-slate-50 px-2 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
@@ -203,7 +295,7 @@ function EmbeddedEmbedPanel({ clientId }: { clientId: string }) {
         className="text-xs"
         onClick={() => void navigator.clipboard.writeText(listener)}
       >
-        Copy listener
+        {t("clients.copyListener")}
       </Button>
     </div>
   );
@@ -247,8 +339,9 @@ function parseOptionalTtlSeconds(raw: string, label: string): number | null {
   return n;
 }
 
-function buildPayload(values: ClientForm): {
+function buildPayload(values: ClientForm, opts?: { includeTenantId?: boolean }): {
   client_id?: string;
+  tenant_id?: string;
   client_type: "public" | "confidential";
   redirect_uri?: string;
   redirect_urls: string[];
@@ -283,6 +376,7 @@ function buildPayload(values: ClientForm): {
   }
   const payload: {
     client_id?: string;
+    tenant_id?: string;
     client_type: "public" | "confidential";
     redirect_uri?: string;
     redirect_urls: string[];
@@ -320,22 +414,33 @@ function buildPayload(values: ClientForm): {
     })),
   };
   const themeStr = values.embedded_ui_theme_json.trim();
-  if (themeStr) {
+  if (themeStr || values.embedded_locale.trim() || !values.embedded_show_locale_switcher) {
     try {
-      payload.embedded_ui_theme = JSON.parse(themeStr) as object;
+      const merged = mergeEmbeddedUiTheme(
+        themeStr,
+        values.embedded_locale,
+        values.embedded_show_locale_switcher,
+      );
+      if (merged) payload.embedded_ui_theme = merged;
     } catch {
       throw new Error("Embedded UI theme must be valid JSON (see docs/EMBEDDED_IFRAME_PROTOCOL.md).");
     }
   }
   if (scopes) payload.scopes = scopes;
+  if (opts?.includeTenantId && values.tenant_id.trim()) {
+    payload.tenant_id = values.tenant_id.trim();
+  }
   assertSafeRedirectUris(redirect_urls);
   return payload;
 }
 
 function clientToForm(c: OAuthClientRow): ClientForm {
   const all = normalizeUris(c.allowed_redirect_uris);
+  const prefs = embeddedPrefsFromTheme(c.embedded_ui_theme);
+  const themeForJson = themeJsonWithoutLocalePrefs(c.embedded_ui_theme);
   return {
     client_id: c.client_id,
+    tenant_id: c.tenant_id,
     client_type: c.client_type === "confidential" ? "confidential" : "public",
     redirect_urls: all.length ? all.map((u) => ({ value: u })) : [{ value: c.redirect_uri }],
     scope_flags: scopesToFlags(c.scopes ?? ""),
@@ -346,7 +451,9 @@ function clientToForm(c: OAuthClientRow): ClientForm {
     embedded_token_audience: (c.embedded_token_audience ?? "").trim(),
     embedded_parent_origins: normalizeEmbeddedOriginsField(c.embedded_parent_origins),
     embedded_protocol_v2: Boolean(c.embedded_protocol_v2),
-    embedded_ui_theme_json: c.embedded_ui_theme != null ? JSON.stringify(c.embedded_ui_theme, null, 2) : "",
+    embedded_ui_theme_json: themeForJson != null ? JSON.stringify(themeForJson, null, 2) : "",
+    embedded_locale: prefs.locale,
+    embedded_show_locale_switcher: prefs.showSwitcher,
     access_ttl_seconds: c.access_ttl_seconds != null ? String(c.access_ttl_seconds) : "",
     refresh_ttl_seconds: c.refresh_ttl_seconds != null ? String(c.refresh_ttl_seconds) : "",
     user_schema: Array.isArray(c.user_schema)
@@ -361,12 +468,24 @@ function clientToForm(c: OAuthClientRow): ClientForm {
 }
 
 export function ClientsPage() {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   const { data, isLoading, error, isError, refetch } = useClientsQuery();
   const { data: svcSettings } = useServiceSettingsQuery();
+  const isGlobalAdmin = useAuthStore((s) => s.isDeploymentGlobalAdmin);
+  const { data: tenants = [] } = useTenantsQuery(isGlobalAdmin);
+  const tenantNameById = useMemo(() => new Map(tenants.map((t) => [t.id, t.name])), [tenants]);
   const createM = useCreateClientMutation();
   const generateClientIdM = useGenerateClientIdMutation();
   const updateM = useUpdateClientMutation();
   const deleteM = useDeleteClientMutation();
+  const importM = useImportClientsMutation();
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const [exportBusy, setExportBusy] = useState(false);
+  const [importPreview, setImportPreview] = useState<ClientExportEntry[] | null>(null);
+  const [importResult, setImportResult] = useState<ImportClientsResponse | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
 
   const ttlHint = useMemo(() => {
     if (!svcSettings) {
@@ -377,12 +496,17 @@ export function ClientsPage() {
 
   const [openCreate, setOpenCreate] = useState(false);
   const [editing, setEditing] = useState<OAuthClientRow | null>(null);
+  const [tenantsClient, setTenantsClient] = useState<OAuthClientRow | null>(null);
+  const [selectedTenantIds, setSelectedTenantIds] = useState<string[]>([]);
+  const [tenantsBusy, setTenantsBusy] = useState(false);
   const [deleting, setDeleting] = useState<OAuthClientRow | null>(null);
   const [createdClient, setCreatedClient] = useState<{
     clientId: string;
     serverMetadataUrl: string;
     clientSecret?: string;
   } | null>(null);
+  const [devKeyResult, setDevKeyResult] = useState<CreateDevPortalKeyResponse | null>(null);
+  const [devKeyBusy, setDevKeyBusy] = useState<string | null>(null);
 
   const formCreate = useForm<ClientForm>({
     defaultValues: CLIENT_FORM_DEFAULTS,
@@ -407,15 +531,68 @@ export function ClientsPage() {
     <div className="space-y-4">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-sm text-slate-600 dark:text-slate-400">
-          OAuth2 clients: public metadata and masked client secret. Tenant is taken from your admin token.
+          OAuth2 clients: public metadata and masked client secret.
+          {isGlobalAdmin
+            ? " As deployment admin, pick a tenant when creating a client (one client belongs to one tenant group)."
+            : " Tenant is taken from your admin login token."}
         </p>
-        <Button onClick={() => setOpenCreate(true)}>New client</Button>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            type="button"
+            disabled={exportBusy}
+            onClick={async () => {
+              setExportBusy(true);
+              try {
+                const bundle = await exportClients();
+                downloadJsonFile(exportFilename("clients-export"), bundle);
+              } catch (e) {
+                setImportError(getErrorMessage(e));
+              } finally {
+                setExportBusy(false);
+              }
+            }}
+          >
+            {exportBusy ? "Exporting…" : "Export all JSON"}
+          </Button>
+          <Button variant="outline" type="button" onClick={() => importInputRef.current?.click()}>
+            Import JSON
+          </Button>
+          <input
+            ref={importInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={async (e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) return;
+              setImportError(null);
+              try {
+                const text = await file.text();
+                const parsed = JSON.parse(text) as unknown;
+                setImportPreview(parseClientExportFile(parsed));
+              } catch (err) {
+                setImportError(err instanceof Error ? err.message : "Could not read import file");
+              }
+            }}
+          />
+          <Button onClick={() => setOpenCreate(true)}>{t("clients.newClient")}</Button>
+        </div>
       </div>
 
+      {importError && (
+        <InlineError message={importError} title="Import / export error">
+          <Button className="mt-3" variant="outline" type="button" onClick={() => setImportError(null)}>
+            {tCommon("actions.dismiss")}
+          </Button>
+        </InlineError>
+      )}
+
       {isError && error && (
-        <InlineError message={getErrorMessage(error)} title="Could not load clients">
+        <InlineError message={getErrorMessage(error)} title={t("clients.loadError")}>
           <Button className="mt-3" variant="outline" type="button" onClick={() => void refetch()}>
-            Try again
+            {tCommon("errors.tryAgain")}
           </Button>
         </InlineError>
       )}
@@ -424,8 +601,8 @@ export function ClientsPage() {
 
       {!isError && !isLoading && (data?.length ?? 0) === 0 && (
         <EmptyState
-          title="No OAuth clients"
-          description="Create a client to use authorization code or refresh-token flows. Apply migration 0003 on the server for full redirect list and scope fields."
+          title={t("clients.empty")}
+          description={t("clients.emptyDescription")}
         />
       )}
 
@@ -433,38 +610,116 @@ export function ClientsPage() {
         <DataTable<OAuthClientRow>
           data={data ?? []}
           columns={[
-            { key: "client_id", title: "Client ID" },
-            { key: "client_type", title: "Type" },
-            { key: "client_secret_masked", title: "Secret" },
-            { key: "redirect_uri", title: "Primary redirect" },
+            { key: "client_id", title: t("clients.clientId") },
+            ...(isGlobalAdmin
+              ? [
+                  {
+                    key: "tenant_id" as const,
+                    title: "Home tenant",
+                    render: (row: OAuthClientRow) => (
+                      <span className="text-xs">
+                        {tenantNameById.get(row.tenant_id) ?? row.tenant_id.slice(0, 8)}
+                      </span>
+                    ),
+                  },
+                  {
+                    key: "allowed_tenant_ids" as const,
+                    title: "Allowed tenants",
+                    render: (row: OAuthClientRow) => {
+                      const ids = row.allowed_tenant_ids?.length
+                        ? row.allowed_tenant_ids
+                        : [row.tenant_id];
+                      return (
+                        <span className="text-xs">
+                          {ids
+                            .map((id) => tenantNameById.get(id) ?? id.slice(0, 8))
+                            .join(", ")}
+                        </span>
+                      );
+                    },
+                  },
+                ]
+              : []),
+            { key: "client_type", title: t("clients.type") },
+            { key: "client_secret_masked", title: t("clients.secret") },
+            { key: "redirect_uri", title: t("clients.primaryRedirect") },
             {
               key: "allowed_redirect_uris",
-              title: "Allowed redirect URIs",
+              title: t("clients.allowedRedirectUris"),
               render: (row) => <span className="font-mono text-xs">{formatRedirectUrisCell(row.allowed_redirect_uris)}</span>,
             },
-            { key: "scopes", title: "Scopes" },
+            { key: "scopes", title: t("clients.scopes") },
             {
               key: "mfa_policy",
-              title: "2FA policy",
+              title: t("clients.mfaPolicy"),
               render: (row) => <span className="text-xs">{parseMfaPolicy(row.mfa_policy as string | undefined)}</span>,
             },
             {
               key: "embedded_login_enabled",
-              title: "Iframe login",
+              title: t("clients.iframeLogin"),
               render: (row) => (
                 <span className="text-xs">{row.embedded_login_enabled ? "On" : "—"}</span>
               ),
             },
             {
               key: "actions" as const,
-              title: "Actions",
+              title: t("clients.actions"),
               render: (row) => (
                 <div className="flex flex-wrap gap-2">
                   <Button variant="outline" type="button" onClick={() => { setEditing(row); formEdit.reset(clientToForm(row)); }}>
-                    Edit
+                    {tCommon("actions.edit")}
+                  </Button>
+                  {isGlobalAdmin ? (
+                    <Button
+                      variant="outline"
+                      type="button"
+                      onClick={() => {
+                        setTenantsClient(row);
+                        setSelectedTenantIds(
+                          row.allowed_tenant_ids?.length
+                            ? [...row.allowed_tenant_ids]
+                            : [row.tenant_id],
+                        );
+                      }}
+                    >
+                      Tenants
+                    </Button>
+                  ) : null}
+                  <Button
+                    variant="outline"
+                    type="button"
+                    disabled={devKeyBusy === row.id}
+                    onClick={async () => {
+                      setDevKeyBusy(row.id);
+                      setImportError(null);
+                      try {
+                        const res = await createDevPortalKeyForClient(row.id);
+                        setDevKeyResult(res);
+                      } catch (e) {
+                        setImportError(getErrorMessage(e));
+                      } finally {
+                        setDevKeyBusy(null);
+                      }
+                    }}
+                  >
+                    {devKeyBusy === row.id ? "…" : "Dev key"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const bundle = await exportClient(row.id);
+                        downloadJsonFile(exportFilename(`client-${row.client_id}`), bundle);
+                      } catch (e) {
+                        setImportError(getErrorMessage(e));
+                      }
+                    }}
+                  >
+                    Export
                   </Button>
                   <Button variant="danger" type="button" onClick={() => setDeleting(row)}>
-                    Delete
+                    {tCommon("actions.delete")}
                   </Button>
                 </div>
               ),
@@ -474,7 +729,7 @@ export function ClientsPage() {
       )}
 
       {openCreate && (
-        <Modal title="Create OAuth client" onClose={() => setOpenCreate(false)}>
+        <Modal title={t("clients.createTitle")} onClose={() => setOpenCreate(false)}>
           {formCreate.formState.errors.root?.message && (
             <p className="mb-3 text-sm text-red-600 dark:text-red-400" role="alert">
               {formCreate.formState.errors.root.message}
@@ -486,7 +741,7 @@ export function ClientsPage() {
               formCreate.clearErrors("root");
               let payload: ReturnType<typeof buildPayload>;
               try {
-                payload = buildPayload(values);
+                payload = buildPayload(values, { includeTenantId: isGlobalAdmin });
               } catch (e) {
                 formCreate.setError("root", { message: e instanceof Error ? e.message : "Invalid input" });
                 return;
@@ -517,10 +772,10 @@ export function ClientsPage() {
                   formCreate.setValue("client_id", v.client_id, { shouldDirty: true });
                 }}
               >
-                Generate
+                {tCommon("actions.generate")}
               </Button>
             </div>
-            <label className="text-xs text-slate-500">Client Type</label>
+            <label className="text-xs text-slate-500">{t("clients.clientType")}</label>
             <select
               className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
               {...formCreate.register("client_type")}
@@ -528,6 +783,25 @@ export function ClientsPage() {
               <option value="public">Public (PKCE)</option>
               <option value="confidential">Confidential (Client Secret)</option>
             </select>
+            {isGlobalAdmin ? (
+              <div>
+                <label className="mb-1 block text-xs text-slate-500">Tenant group</label>
+                <select
+                  className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                  {...formCreate.register("tenant_id")}
+                >
+                  <option value="">Auto-create tenant (named after client ID)</option>
+                  {tenants.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name} ({t.id.slice(0, 8)}…)
+                    </option>
+                  ))}
+                </select>
+                <p className="mt-1 text-xs text-slate-500">
+                  Each OAuth client belongs to exactly one tenant. Users and SDK user-admin API calls are scoped to that tenant.
+                </p>
+              </div>
+            ) : null}
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
               <p className="mb-1 text-xs font-medium text-slate-600 dark:text-slate-400">Token lifetimes (OAuth2 / OIDC)</p>
               <p className="mb-2 text-xs text-slate-500 dark:text-slate-400">{ttlHint}</p>
@@ -537,7 +811,7 @@ export function ClientsPage() {
               <Input placeholder="default" inputMode="numeric" {...formCreate.register("refresh_ttl_seconds")} />
             </div>
             <div>
-              <label className="mb-2 block text-xs text-slate-500">Authorization scopes</label>
+              <label className="mb-2 block text-xs text-slate-500">{t("clients.authorizationScopes")}</label>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {AUTH_SCOPE_OPTIONS.map((scope) => (
                   <label key={scope.key} className="flex items-center gap-2 text-sm">
@@ -548,54 +822,54 @@ export function ClientsPage() {
               </div>
             </div>
             <div>
-              <label className="mb-2 block text-xs text-slate-500">Redirect URLs</label>
+              <label className="mb-2 block text-xs text-slate-500">{t("clients.redirectUrls")}</label>
               <div className="space-y-2">
                 {createRedirects.fields.map((f, idx) => (
                   <div key={f.id} className="flex gap-2">
                     <Input placeholder="https://app.example.com/callback" {...formCreate.register(`redirect_urls.${idx}.value`)} />
                     <Button type="button" variant="outline" onClick={() => createRedirects.remove(idx)} disabled={createRedirects.fields.length <= 1}>
-                      Remove
+                      {tCommon("actions.remove")}
                     </Button>
                   </div>
                 ))}
                 <Button type="button" variant="outline" onClick={() => createRedirects.append({ value: "" })}>
-                  Add URL
+                  {t("clients.addUrl")}
                 </Button>
               </div>
             </div>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" {...formCreate.register("allow_user_registration")} />
-              Allow user registration
+              {t("clients.allowUserRegistration")}
             </label>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               When embedded iframe login is enabled, this also shows the <strong>Register</strong> tab on{" "}
               <code className="text-xs">/embedded-login</code> (email verification is required before sign-in).
             </p>
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
-              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">Client 2FA (TOTP / Authenticator)</p>
-              <label className="mb-1 block text-xs text-slate-500">Policy</label>
+              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">{t("clients.clientTwoFactor")}</p>
+              <label className="mb-1 block text-xs text-slate-500">{t("clients.policy")}</label>
               <select
                 className="mb-2 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
                 {...formCreate.register("mfa_policy")}
               >
-                <option value="off">Off</option>
-                <option value="optional">Optional</option>
-                <option value="required">Required</option>
+                <option value="off">{t("clients.off")}</option>
+                <option value="optional">{t("clients.optional")}</option>
+                <option value="required">{t("clients.required")}</option>
               </select>
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formCreate.register("allow_client_totp_enrollment")} />
-                Allow users to enroll Authenticator for this client
+                {t("clients.allowAuthenticatorEnrollment")}
               </label>
             </div>
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
-              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">Embedded iframe login</p>
+              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">{t("clients.embeddedIframeLogin")}</p>
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formCreate.register("embedded_login_enabled")} />
-                Enable <code className="rounded bg-slate-100 px-1 text-xs dark:bg-slate-900">/embedded-login</code> for this client
+                {t("clients.enableEmbeddedLogin")}
               </label>
               <label className="mb-1 mt-2 block text-xs text-slate-500">JWT audience override (optional; default = client ID)</label>
               <Input placeholder="e.g. my-api" {...formCreate.register("embedded_token_audience")} />
-              <label className="mb-1 mt-2 block text-xs text-slate-500">Parent page origins (CSP + postMessage)</label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.parentOrigins")}</label>
               <p className="mb-2 text-xs text-slate-500">Exact origins or <code className="text-xs">https://*.example.com</code></p>
               <div className="space-y-2">
                 {createEmbeddedOrigins.fields.map((f, idx) => (
@@ -612,14 +886,30 @@ export function ClientsPage() {
                   </div>
                 ))}
                 <Button type="button" variant="outline" onClick={() => createEmbeddedOrigins.append({ value: "" })}>
-                  Add origin
+                  {t("clients.addOrigin")}
                 </Button>
               </div>
               <label className="mt-3 flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formCreate.register("embedded_protocol_v2")} />
                 Embedded protocol v2 (envelope, INIT, THEME_UPDATE; see docs)
               </label>
-              <label className="mb-1 mt-2 block text-xs text-slate-500">UI theme (optional JSON, whitelisted tokens)</label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.embeddedDefaultLocale")}</label>
+              <select
+                className="mb-2 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                {...formCreate.register("embedded_locale")}
+              >
+                <option value="">{t("clients.embeddedLocaleInherit")}</option>
+                {SUPPORTED_LOCALES.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {tCommon(`language.names.${loc}`)}
+                  </option>
+                ))}
+              </select>
+              <label className="mb-2 flex items-center gap-2 text-sm">
+                <input type="checkbox" {...formCreate.register("embedded_show_locale_switcher")} />
+                {t("clients.embeddedShowLocaleSwitcher")}
+              </label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.uiTheme")}</label>
               <textarea
                 className="min-h-[100px] w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 placeholder='{"v":1,"colorScheme":"light","colors":{"primary":"#0f3d8a"}}'
@@ -666,7 +956,7 @@ export function ClientsPage() {
               </div>
             )}
             <Button type="submit" className="w-full" disabled={createM.isPending}>
-              {createM.isPending ? "Creating…" : "Create"}
+              {createM.isPending ? tCommon("actions.processing") : tCommon("actions.create")}
             </Button>
           </form>
         </Modal>
@@ -698,7 +988,7 @@ export function ClientsPage() {
           </div>
           {createdClient.clientSecret ? (
             <>
-              <p className="mb-2 text-sm text-red-600 dark:text-red-400">This secret is shown only once.</p>
+              <p className="mb-2 text-sm text-red-600 dark:text-red-400">{t("clients.secretWarning")}</p>
               <textarea
                 className="min-h-[88px] w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 readOnly
@@ -718,20 +1008,96 @@ export function ClientsPage() {
               </Button>
             ) : null}
             <Button type="button" onClick={() => setCreatedClient(null)}>
-              Done
+              {tCommon("actions.close")}
             </Button>
           </div>
         </Modal>
       )}
 
+      {tenantsClient && (
+        <Modal title={`Allowed tenants — ${tenantsClient.client_id}`} onClose={() => setTenantsClient(null)}>
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600 dark:text-slate-400">
+              Users from selected tenant groups can authorize with this OAuth client. Home tenant{" "}
+              <code className="text-xs">
+                {tenantNameById.get(tenantsClient.tenant_id) ?? tenantsClient.tenant_id}
+              </code>{" "}
+              is always included.
+            </p>
+            <div className="max-h-64 space-y-2 overflow-y-auto">
+              {tenants.map((t) => {
+                const checked = selectedTenantIds.includes(t.id);
+                const isHome = t.id === tenantsClient.tenant_id;
+                return (
+                  <label key={t.id} className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={checked || isHome}
+                      disabled={isHome || tenantsBusy}
+                      onChange={() => {
+                        if (isHome) return;
+                        setSelectedTenantIds((prev) =>
+                          checked ? prev.filter((id) => id !== t.id) : [...prev, t.id],
+                        );
+                      }}
+                    />
+                    <span>
+                      {t.name}
+                      {isHome ? " (home)" : ""}
+                    </span>
+                    <code className="text-[11px] text-slate-500">{t.id.slice(0, 8)}…</code>
+                  </label>
+                );
+              })}
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="outline" onClick={() => setTenantsClient(null)}>
+                {tCommon("actions.cancel")}
+              </Button>
+              <Button
+                type="button"
+                disabled={tenantsBusy}
+                onClick={async () => {
+                  setTenantsBusy(true);
+                  setImportError(null);
+                  try {
+                    const ids = Array.from(
+                      new Set([tenantsClient.tenant_id, ...selectedTenantIds]),
+                    );
+                    await setClientTenants(tenantsClient.id, ids);
+                    setTenantsClient(null);
+                    await refetch();
+                  } catch (e) {
+                    setImportError(getErrorMessage(e));
+                  } finally {
+                    setTenantsBusy(false);
+                  }
+                }}
+              >
+                {tCommon("actions.save")}
+              </Button>
+            </div>
+          </div>
+        </Modal>
+      )}
+
       {editing && (
-        <Modal title="Edit OAuth client" onClose={() => setEditing(null)}>
+        <Modal title={t("clients.editTitle")} onClose={() => setEditing(null)}>
           {formEdit.formState.errors.root?.message && (
             <p className="mb-3 text-sm text-red-600 dark:text-red-400" role="alert">
               {formEdit.formState.errors.root.message}
             </p>
           )}
           <p className="mb-2 text-sm text-slate-600 dark:text-slate-400">Secret: {editing.client_secret_masked}</p>
+          {isGlobalAdmin ? (
+            <p className="mb-2 text-sm text-slate-600 dark:text-slate-400">
+              Tenant:{" "}
+              <code className="text-xs">
+                {tenantNameById.get(editing.tenant_id) ?? editing.tenant_id}
+              </code>{" "}
+              (fixed at create time)
+            </p>
+          ) : null}
           <form
             className="space-y-3"
             onSubmit={formEdit.handleSubmit(async (values) => {
@@ -763,7 +1129,7 @@ export function ClientsPage() {
               <Input placeholder="default" inputMode="numeric" {...formEdit.register("refresh_ttl_seconds")} />
             </div>
             <div>
-              <label className="mb-2 block text-xs text-slate-500">Authorization scopes</label>
+              <label className="mb-2 block text-xs text-slate-500">{t("clients.authorizationScopes")}</label>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {AUTH_SCOPE_OPTIONS.map((scope) => (
                   <label key={scope.key} className="flex items-center gap-2 text-sm">
@@ -784,37 +1150,37 @@ export function ClientsPage() {
             </div>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" {...formEdit.register("allow_user_registration")} />
-              Allow user registration
+              {t("clients.allowUserRegistration")}
             </label>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Enables the <strong>Register</strong> tab on <code className="text-xs">/embedded-login</code> when embedded login is on
               (email verification required).
             </p>
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
-              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">Client 2FA (TOTP / Authenticator)</p>
-              <label className="mb-1 block text-xs text-slate-500">Policy</label>
+              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">{t("clients.clientTwoFactor")}</p>
+              <label className="mb-1 block text-xs text-slate-500">{t("clients.policy")}</label>
               <select
                 className="mb-2 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
                 {...formEdit.register("mfa_policy")}
               >
-                <option value="off">Off</option>
-                <option value="optional">Optional</option>
-                <option value="required">Required</option>
+                <option value="off">{t("clients.off")}</option>
+                <option value="optional">{t("clients.optional")}</option>
+                <option value="required">{t("clients.required")}</option>
               </select>
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formEdit.register("allow_client_totp_enrollment")} />
-                Allow users to enroll Authenticator for this client
+                {t("clients.allowAuthenticatorEnrollment")}
               </label>
             </div>
             <div className="rounded-md border border-slate-200 p-3 dark:border-slate-800">
-              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">Embedded iframe login</p>
+              <p className="mb-2 text-xs font-medium text-slate-600 dark:text-slate-400">{t("clients.embeddedIframeLogin")}</p>
               <label className="flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formEdit.register("embedded_login_enabled")} />
-                Enable <code className="rounded bg-slate-100 px-1 text-xs dark:bg-slate-900">/embedded-login</code>
+                {t("clients.enableEmbeddedLogin")}
               </label>
               <label className="mb-1 mt-2 block text-xs text-slate-500">JWT audience override (optional)</label>
               <Input placeholder="Default: client ID" {...formEdit.register("embedded_token_audience")} />
-              <label className="mb-1 mt-2 block text-xs text-slate-500">Parent origins</label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.parentOrigins")}</label>
               <div className="space-y-2">
                 {editEmbeddedOrigins.fields.map((f, idx) => (
                   <div key={f.id} className="flex gap-2">
@@ -825,19 +1191,35 @@ export function ClientsPage() {
                       onClick={() => editEmbeddedOrigins.remove(idx)}
                       disabled={editEmbeddedOrigins.fields.length <= 1}
                     >
-                      Remove
+                      {tCommon("actions.remove")}
                     </Button>
                   </div>
                 ))}
                 <Button type="button" variant="outline" onClick={() => editEmbeddedOrigins.append({ value: "" })}>
-                  Add origin
+                  {t("clients.addOrigin")}
                 </Button>
               </div>
               <label className="mt-3 flex items-center gap-2 text-sm">
                 <input type="checkbox" {...formEdit.register("embedded_protocol_v2")} />
                 Embedded protocol v2 (envelope, INIT, THEME_UPDATE)
               </label>
-              <label className="mb-1 mt-2 block text-xs text-slate-500">UI theme (optional JSON)</label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.embeddedDefaultLocale")}</label>
+              <select
+                className="mb-2 w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-900"
+                {...formEdit.register("embedded_locale")}
+              >
+                <option value="">{t("clients.embeddedLocaleInherit")}</option>
+                {SUPPORTED_LOCALES.map((loc) => (
+                  <option key={loc} value={loc}>
+                    {tCommon(`language.names.${loc}`)}
+                  </option>
+                ))}
+              </select>
+              <label className="mb-2 flex items-center gap-2 text-sm">
+                <input type="checkbox" {...formEdit.register("embedded_show_locale_switcher")} />
+                {t("clients.embeddedShowLocaleSwitcher")}
+              </label>
+              <label className="mb-1 mt-2 block text-xs text-slate-500">{t("clients.uiTheme")}</label>
               <textarea
                 className="min-h-[100px] w-full rounded-md border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 placeholder='{"v":1,"colorScheme":"light"}'
@@ -846,21 +1228,121 @@ export function ClientsPage() {
               <EmbeddedEmbedPanel clientId={watchedEditClientId} />
             </div>
             <Button type="submit" className="w-full" disabled={updateM.isPending}>
-              {updateM.isPending ? "Saving…" : "Save"}
+              {updateM.isPending ? tCommon("actions.processing") : tCommon("actions.save")}
             </Button>
           </form>
         </Modal>
       )}
 
+      {importPreview && (
+        <Modal title="Import OAuth clients" onClose={() => setImportPreview(null)}>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            {importPreview.length} client(s) will be created. Existing <code className="text-xs">client_id</code> values
+            in this tenant will be rejected (create-only import).
+          </p>
+          <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-3 font-mono text-xs dark:border-slate-800">
+            {importPreview.map((c) => (
+              <li key={c.client_id}>{c.client_id}</li>
+            ))}
+          </ul>
+          {importM.isError && (
+            <p className="mt-2 text-sm text-red-600 dark:text-red-400">{getErrorMessage(importM.error)}</p>
+          )}
+          <div className="mt-4 flex justify-end gap-2">
+            <Button variant="outline" type="button" onClick={() => setImportPreview(null)}>
+              {tCommon("actions.cancel")}
+            </Button>
+            <Button
+              type="button"
+              disabled={importM.isPending}
+              onClick={async () => {
+                try {
+                  const result = await importM.mutateAsync(importPreview);
+                  setImportPreview(null);
+                  setImportResult(result);
+                } catch {
+                  // error shown above
+                }
+              }}
+            >
+              {importM.isPending ? "Importing…" : "Import"}
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {importResult && (
+        <Modal
+          title={importResult.errors.length > 0 ? "Import completed with errors" : "Import successful"}
+          onClose={() => setImportResult(null)}
+        >
+          {importResult.created.length > 0 && (
+            <div className="space-y-3">
+              <p className="text-sm text-slate-600 dark:text-slate-400">
+                Created {importResult.created.length} client(s). Save any secrets now — they are not shown again.
+              </p>
+              {importResult.created.map((c) => (
+                <div key={c.id} className="rounded-md border border-slate-200 p-3 text-sm dark:border-slate-800">
+                  <p>
+                    Client ID: <span className="font-mono">{c.client_id}</span>
+                  </p>
+                  {c.client_secret && (
+                    <>
+                      <label className="mb-1 mt-2 block text-xs text-slate-500">Client secret</label>
+                      <Input readOnly value={c.client_secret} className="font-mono text-xs" />
+                      <Button
+                        className="mt-2"
+                        variant="outline"
+                        type="button"
+                        onClick={() => void navigator.clipboard.writeText(c.client_secret ?? "")}
+                      >
+                        Copy secret
+                      </Button>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {importResult.errors.length > 0 && (
+            <div className="mt-3">
+              <p className="mb-2 text-sm font-medium text-red-600 dark:text-red-400">Errors</p>
+              <ul className="space-y-1 text-xs text-red-600 dark:text-red-400">
+                {importResult.errors.map((e) => (
+                  <li key={`${e.client_id}-${e.error}`}>
+                    <span className="font-mono">{e.client_id || "(empty)"}</span>: {e.error}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="mt-4 flex justify-end">
+            <Button type="button" onClick={() => setImportResult(null)}>
+              {tCommon("actions.close")}
+            </Button>
+          </div>
+        </Modal>
+      )}
+
+      {devKeyResult && (
+        <Modal title="Dev portal key" onClose={() => setDevKeyResult(null)}>
+          <p className="mb-2 text-sm text-amber-700 dark:text-amber-300">{devKeyResult.message}</p>
+          <label className="block text-xs font-medium text-slate-500">Key (shown once)</label>
+          <Input readOnly value={devKeyResult.key} className="mb-3 font-mono text-xs" />
+          <label className="block text-xs font-medium text-slate-500">Dashboard URL</label>
+          <Input readOnly value={devKeyResult.dashboard_url} className="font-mono text-xs" />
+        </Modal>
+      )}
+
       {deleting && (
-        <Modal title="Delete client?" onClose={() => setDeleting(null)}>
+        <Modal title={t("clients.deleteTitle")} onClose={() => setDeleting(null)}>
           <p className="text-sm text-slate-600 dark:text-slate-400">
             Delete <span className="font-medium">{deleting.client_id}</span>? Applications using it will fail until reconfigured.
           </p>
           {deleteM.isError && <p className="mt-2 text-sm text-red-600">{getErrorMessage(deleteM.error)}</p>}
           <div className="mt-4 flex justify-end gap-2">
             <Button variant="outline" type="button" onClick={() => setDeleting(null)}>
-              Cancel
+              {tCommon("actions.cancel")}
             </Button>
             <Button
               variant="danger"
@@ -875,7 +1357,7 @@ export function ClientsPage() {
                 }
               }}
             >
-              {deleteM.isPending ? "Deleting…" : "Delete"}
+              {deleteM.isPending ? tCommon("actions.processing") : tCommon("actions.delete")}
             </Button>
           </div>
         </Modal>

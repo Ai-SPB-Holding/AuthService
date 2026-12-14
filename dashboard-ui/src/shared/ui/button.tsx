@@ -18,8 +18,9 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
         variant === "default" &&
           "bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white",
         variant === "outline" &&
-          "border border-slate-300/90 bg-white/90 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/90 dark:hover:bg-slate-800",
-        variant === "ghost" && "hover:bg-slate-100 dark:hover:bg-slate-800",
+          "border border-slate-300/90 bg-white/90 text-slate-900 hover:border-slate-400 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/90 dark:text-slate-100 dark:hover:bg-slate-800",
+        variant === "ghost" &&
+          "text-slate-900 hover:bg-slate-100 dark:text-slate-100 dark:hover:bg-slate-800",
         variant === "danger" && "bg-red-600 text-white hover:bg-red-500",
         className,
       )}

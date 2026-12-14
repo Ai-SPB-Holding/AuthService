@@ -1,0 +1,8 @@
+# Build context hygiene for dashboard-ui/Dockerfile*
+node_modules
+dist
+dist-*
+.DS_Store
+*.tsbuildinfo
+.env
+.env.*

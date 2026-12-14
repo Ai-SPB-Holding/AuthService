@@ -1,5 +1,7 @@
 import { isAxiosError, type AxiosError } from "axios";
 
+import { mfaLoginErrorMessage } from "@/shared/lib/mfa-login-errors";
+
 export type ApiErrorDetails = {
   message: string;
   httpStatus: number;
@@ -78,5 +80,6 @@ export function parseAxiosError(err: AxiosError<unknown>): AppApiError {
 }
 
 export function getErrorMessage(e: unknown): string {
-  return parseApiError(e).message;
+  const parsed = parseApiError(e);
+  return mfaLoginErrorMessage(parsed.message) ?? parsed.message;
 }

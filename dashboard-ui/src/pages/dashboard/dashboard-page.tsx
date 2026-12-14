@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 
 import { useAuthStore } from "@/features/auth/auth-store";
 import { dashboardStatsKey } from "@/features/dashboard/use-dashboard-stats";
@@ -7,16 +8,19 @@ import { useDashboardStats } from "@/features/dashboard/use-dashboard-stats";
 import { rbacQueryKey } from "@/features/rbac/use-rbac-query";
 import { useSSE } from "@/hooks/use-sse";
 import { getErrorMessage } from "@/shared/api/api-error";
+import { MinuteSeriesChart } from "@/widgets/dashboard/minute-series-chart";
 import { StatsCards } from "@/widgets/stats-cards/stats-cards";
 import { Card } from "@/shared/ui/card";
 import { Button } from "@/shared/ui/button";
-import { EmptyState, InlineError } from "@/shared/ui/status-blocks";
+import { InlineError } from "@/shared/ui/status-blocks";
 
 function formatCount(n: number) {
   return n.toLocaleString();
 }
 
 export function DashboardPage() {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   const queryClient = useQueryClient();
   const { data, isLoading, isError, error, refetch, isFetching } = useDashboardStats();
   const isDeploymentGlobalAdmin = useAuthStore((s) => s.isDeploymentGlobalAdmin);
@@ -37,67 +41,76 @@ export function DashboardPage() {
   const stats = useMemo(() => {
     if (!data) {
       return [
-        { label: "Users", value: "—" },
-        { label: "OAuth clients", value: "—" },
-        { label: "Roles", value: "—" },
-        { label: "Active users (24h)", value: "—" },
-        { label: "Logins / hour", value: "—" },
-        { label: "Auth errors / hour", value: "—" },
+        { label: t("dashboard.users"), value: "—" },
+        { label: t("dashboard.oauthClients"), value: "—" },
+        { label: t("dashboard.roles"), value: "—" },
+        { label: t("dashboard.activeUsers24h"), value: "—" },
+        { label: t("dashboard.loginsPerHour"), value: "—" },
+        { label: t("dashboard.authErrorsPerHour"), value: "—" },
       ];
     }
     return [
-      { label: "Users", value: formatCount(data.user_count) },
-      { label: "OAuth clients", value: formatCount(data.oauth_clients_count) },
-      { label: "Roles", value: formatCount(data.roles_count) },
-      { label: "Active users (24h)", value: formatCount(data.active_users_24h) },
-      { label: "Logins / hour", value: formatCount(data.logins_last_hour) },
-      { label: "Auth errors / hour", value: formatCount(data.auth_failures_last_hour) },
+      { label: t("dashboard.users"), value: formatCount(data.user_count) },
+      { label: t("dashboard.oauthClients"), value: formatCount(data.oauth_clients_count) },
+      { label: t("dashboard.roles"), value: formatCount(data.roles_count) },
+      { label: t("dashboard.activeUsers24h"), value: formatCount(data.active_users_24h) },
+      { label: t("dashboard.loginsPerHour"), value: formatCount(data.logins_last_hour) },
+      { label: t("dashboard.authErrorsPerHour"), value: formatCount(data.auth_failures_last_hour) },
     ];
-  }, [data]);
+  }, [data, t]);
+
+  const loginActivity = data?.login_activity ?? [];
+  const errorActivity = data?.error_activity ?? [];
 
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm text-slate-500 dark:text-slate-400">
           {isDeploymentGlobalAdmin
-            ? "Aggregated across all tenants (your user is in AUTH__GLOBAL_ADMIN_USER_IDS or AUTH__AUTH_SERVICE_DEPLOYMENT_ADMINS on the API). Logins and auth failures are from password flow."
-            : "Metrics for the tenant in your access token only. Logins and auth failures are from password flow."}
+            ? t("dashboard.globalMetrics")
+            : t("dashboard.tenantMetrics")}
         </p>
-        {isFetching && !isLoading && <span className="text-xs text-slate-500">Updating…</span>}
+        {isFetching && !isLoading && <span className="text-xs text-slate-500">{t("dashboard.updating")}</span>}
       </div>
 
       {isError && (
-        <InlineError title="Could not load dashboard" message={getErrorMessage(error)}>
+        <InlineError title={t("dashboard.loadError")} message={getErrorMessage(error)}>
           <Button className="mt-3" type="button" variant="outline" onClick={() => void refetch()}>
-            Retry
+            {tCommon("actions.retry")}
           </Button>
         </InlineError>
       )}
 
       {isLoading && !isError && (
         <p className="text-sm text-slate-500" role="status">
-          Loading stats…
+          {t("dashboard.loading")}
         </p>
       )}
 
       {!isError && <StatsCards stats={stats} />}
 
-      <div className="grid gap-4 lg:grid-cols-2">
-        <Card>
-          <h3 className="mb-4 text-sm font-semibold">Login activity</h3>
-          <EmptyState
-            title="No time-series yet"
-            description="Per-minute charts can be added when the API exposes historical series."
-          />
-        </Card>
-        <Card>
-          <h3 className="mb-4 text-sm font-semibold">Error rate</h3>
-          <EmptyState
-            title="No time-series yet"
-            description="The summary cards show failed password logins in the last hour."
-          />
-        </Card>
-      </div>
+      {!isError && !isLoading && (
+        <div className="grid gap-4 lg:grid-cols-2">
+          <Card className="p-4 sm:p-5">
+            <h3 className="mb-4 text-sm font-semibold text-slate-900 dark:text-slate-100">{t("dashboard.loginActivity")}</h3>
+            <MinuteSeriesChart
+              points={loginActivity}
+              total={data?.logins_last_hour ?? 0}
+              emptyHint={t("dashboard.noSuccessfulLogins")}
+              barClassName="bg-emerald-600 dark:bg-emerald-400"
+            />
+          </Card>
+          <Card className="p-4 sm:p-5">
+            <h3 className="mb-4 text-sm font-semibold text-slate-900 dark:text-slate-100">{t("dashboard.errorRate")}</h3>
+            <MinuteSeriesChart
+              points={errorActivity}
+              total={data?.auth_failures_last_hour ?? 0}
+              emptyHint={t("dashboard.noFailedLogins")}
+              barClassName="bg-rose-600 dark:bg-rose-400"
+            />
+          </Card>
+        </div>
+      )}
     </div>
   );
 }

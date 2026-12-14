@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 
 import { rbacQueryKey, useRbacQuery } from "@/features/rbac/use-rbac-query";
 import { useSSE } from "@/hooks/use-sse";
@@ -10,6 +11,8 @@ import { DataTable } from "@/shared/ui/table";
 import { EmptyState, InlineError, ListSkeleton } from "@/shared/ui/status-blocks";
 
 export function RolesPage() {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   const queryClient = useQueryClient();
   const { data, isLoading, isError, error, refetch, isFetching } = useRbacQuery();
 
@@ -30,12 +33,12 @@ export function RolesPage() {
         Roles, permissions, and <strong>role ↔ permission</strong> links for your tenant. Manage assignments via API or database
         (UI editing can be added later).
       </p>
-      {isFetching && !isLoading && <p className="text-xs text-slate-500">Refreshing…</p>}
+      {isFetching && !isLoading && <p className="text-xs text-slate-500">{tCommon("actions.refresh")}…</p>}
 
       {isError && (
-        <InlineError title="Could not load RBAC" message={getErrorMessage(error)}>
+        <InlineError title={t("roles.loadError")} message={getErrorMessage(error)}>
           <Button className="mt-3" type="button" variant="outline" onClick={() => void refetch()}>
-            Retry
+            {tCommon("actions.retry")}
           </Button>
         </InlineError>
       )}
@@ -45,37 +48,37 @@ export function RolesPage() {
       {!isError && !isLoading && data && (
         <>
           <section>
-            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">Roles</h2>
+            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">{t("roles.title")}</h2>
             {data.roles.length === 0 ? (
-              <EmptyState title="No roles" description="Create roles with POST /admin/roles" />
+              <EmptyState title={t("roles.emptyRoles")} description="POST /admin/roles" />
             ) : (
               <DataTable
                 data={data.roles}
                 columns={[
-                  { key: "name", title: "Name" },
-                  { key: "id", title: "ID" },
+                  { key: "name", title: t("roles.name") },
+                  { key: "id", title: t("roles.id") },
                 ]}
               />
             )}
           </section>
 
           <section>
-            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">Permissions</h2>
+            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">{t("roles.permissions")}</h2>
             {data.permissions.length === 0 ? (
-              <EmptyState title="No permissions" description="Create permissions with POST /admin/permissions" />
+              <EmptyState title={t("roles.emptyPermissions")} description="POST /admin/permissions" />
             ) : (
               <DataTable
                 data={data.permissions}
                 columns={[
-                  { key: "name", title: "Name" },
-                  { key: "id", title: "ID" },
+                  { key: "name", title: t("roles.name") },
+                  { key: "id", title: t("roles.id") },
                 ]}
               />
             )}
           </section>
 
           <section>
-            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">RBAC mapping (role → permission)</h2>
+            <h2 className="mb-2 text-sm font-semibold text-slate-800 dark:text-slate-200">{t("roles.mapping")}</h2>
             {data.role_permissions.length === 0 ? (
               <Card className="p-4">
                 <p className="text-sm text-slate-600 dark:text-slate-400">
@@ -87,10 +90,10 @@ export function RolesPage() {
               <DataTable
                 data={data.role_permissions.map((row) => ({ ...row, id: `${row.role_id}-${row.permission_id}` }))}
                 columns={[
-                  { key: "role_name", title: "Role" },
-                  { key: "permission_name", title: "Permission" },
-                  { key: "role_id", title: "Role ID" },
-                  { key: "permission_id", title: "Permission ID" },
+                  { key: "role_name", title: t("roles.role") },
+                  { key: "permission_name", title: t("roles.permission") },
+                  { key: "role_id", title: t("roles.roleId") },
+                  { key: "permission_id", title: t("roles.permissionId") },
                 ]}
               />
             )}

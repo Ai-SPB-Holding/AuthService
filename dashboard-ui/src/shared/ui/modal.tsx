@@ -41,7 +41,11 @@ export function Modal({ title, onClose, children, className }: ModalProps) {
 
   return createPortal(
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-4"
+      className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/45 p-3 sm:items-center sm:p-4"
+      style={{
+        paddingTop: "max(0.75rem, env(safe-area-inset-top))",
+        paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))",
+      }}
       role="dialog"
       aria-modal="true"
       aria-labelledby={labelId}
@@ -51,7 +55,7 @@ export function Modal({ title, onClose, children, className }: ModalProps) {
     >
       <div
         className={cn(
-          "flex max-h-[min(90vh,720px)] w-full max-w-lg flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-lg dark:border-slate-800 dark:bg-slate-900",
+          "flex max-h-[min(90dvh,720px)] w-full max-w-[min(100%,32rem)] flex-col rounded-xl border border-slate-200 bg-white p-4 shadow-lg sm:max-w-lg dark:border-slate-800 dark:bg-slate-900",
           className,
         )}
       >

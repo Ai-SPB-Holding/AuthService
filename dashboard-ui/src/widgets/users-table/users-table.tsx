@@ -1,4 +1,5 @@
 import { memo } from "react";
+import { useTranslation } from "react-i18next";
 
 import type { User, UserListOrder, UserListSort } from "@/shared/types/user";
 import { DataTable } from "@/shared/ui/table";
@@ -34,20 +35,22 @@ function UsersTableComponent({
   order: UserListOrder;
   onColumnSort: (key: UserListSort) => void;
 }) {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   return (
     <DataTable
       data={users}
       columns={[
         {
           key: "registration_source",
-          title: "Source",
+          title: t("users.source"),
           titleContent: (
             <button
               type="button"
               className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white"
               onClick={() => onColumnSort("registration_source")}
             >
-              Source {sortIndicator(sort === "registration_source", order)}
+              {t("users.source")} {sortIndicator(sort === "registration_source", order)}
             </button>
           ),
           render: (row) => (
@@ -58,49 +61,61 @@ function UsersTableComponent({
         },
         {
           key: "email",
-          title: "Email",
+          title: t("users.email"),
           titleContent: (
             <button
               type="button"
               className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white"
               onClick={() => onColumnSort("email")}
             >
-              Email {sortIndicator(sort === "email", order)}
+              {t("users.email")} {sortIndicator(sort === "email", order)}
             </button>
           ),
         },
         {
           key: "created_at",
-          title: "Registered",
+          title: t("users.registered"),
           titleContent: (
             <button
               type="button"
               className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white"
               onClick={() => onColumnSort("created_at")}
             >
-              Registered {sortIndicator(sort === "created_at", order)}
+              {t("users.registered")} {sortIndicator(sort === "created_at", order)}
             </button>
           ),
           render: (row) => formatRegistered(row.created_at),
         },
-        { key: "tenant_id", title: "Tenant" },
-        { key: "is_active", title: "Active", render: (row) => (row.is_active ? "Yes" : "No") },
+        {
+          key: "tenant_id",
+          title: t("users.tenant"),
+          titleContent: (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 dark:text-slate-200 dark:hover:text-white"
+              onClick={() => onColumnSort("tenant_id")}
+            >
+              {t("users.tenant")} {sortIndicator(sort === "tenant_id", order)}
+            </button>
+          ),
+        },
+        { key: "is_active", title: tCommon("status.active"), render: (row) => (row.is_active ? tCommon("status.yes") : tCommon("status.no")) },
         {
           key: "email_verified",
-          title: "Email OK",
-          render: (row) => (row.email_verified ? "Yes" : "No"),
+          title: t("users.emailOk"),
+          render: (row) => (row.email_verified ? tCommon("status.yes") : tCommon("status.no")),
         },
         {
           key: "is_locked",
-          title: "Locked",
-          render: (row) => (row.is_locked ? "Yes" : "No"),
+          title: tCommon("status.locked"),
+          render: (row) => (row.is_locked ? tCommon("status.yes") : tCommon("status.no")),
         },
         {
           key: "actions",
-          title: "Actions",
+          title: t("clients.actions"),
           render: (row) => (
             <Button variant="outline" type="button" onClick={() => onEdit(row)}>
-              Edit
+              {tCommon("actions.edit")}
             </Button>
           ),
         },

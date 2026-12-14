@@ -1,0 +1,15 @@
+# Repo-root build context (deploy/docker/Dockerfile.publish)
+.git
+**/target
+**/target-*
+**/node_modules
+**/dist
+**/dist-*
+.release
+tmp
+var
+.env
+.env.*
+*.pem
+.DS_Store
+test/reports

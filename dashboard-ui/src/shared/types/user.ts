@@ -12,5 +12,16 @@ export type User = {
   roles?: string[];
 };
 
-export type UserListSort = "created_at" | "email" | "registration_source";
+export type UserListSort = "created_at" | "email" | "registration_source" | "tenant_id";
 export type UserListOrder = "asc" | "desc";
+
+/** Query params for `GET /admin/users`. */
+export type UserListFilters = {
+  q?: string;
+  tenant_id?: string;
+  is_active?: boolean;
+  is_locked?: boolean;
+  email_verified?: boolean;
+  totp_enabled?: boolean;
+  registration_source?: string;
+};

@@ -1,11 +1,18 @@
 import { apiClient } from "@/shared/api/http-client";
 import { endpoints } from "@/shared/api/endpoints";
 import type { OAuthClientRow } from "@/shared/types/oauth-client";
+import type {
+  ClientExportBundle,
+  ClientExportEntry,
+  ImportClientsResponse,
+} from "@/shared/types/client-export";
 
 export type MfaPolicy = "off" | "optional" | "required";
 
 export type ClientWritePayload = {
   client_id?: string;
+  /** Global admin only: bind client to an existing tenant. Omit to auto-create a tenant named after client_id. */
+  tenant_id?: string;
   client_type?: "public" | "confidential";
   redirect_uri?: string;
   redirect_urls?: string[];
@@ -65,10 +72,45 @@ export async function deleteClient(id: string) {
   return data;
 }
 
+export async function getClientTenants(id: string) {
+  const { data } = await apiClient.get<{
+    client_id: string;
+    home_tenant_id: string;
+    tenant_ids: string[];
+  }>(endpoints.admin.clients.tenants(id));
+  return data;
+}
+
+export async function setClientTenants(id: string, tenantIds: string[]) {
+  const { data } = await apiClient.put<{
+    ok: boolean;
+    home_tenant_id: string;
+    tenant_ids: string[];
+  }>(endpoints.admin.clients.tenants(id), { tenant_ids: tenantIds });
+  return data;
+}
+
 export async function generateClientId() {
   const { data } = await apiClient.post<{ client_id: string }>(endpoints.admin.clients.generateId);
   return data;
 }
+
+export async function exportClients() {
+  const { data } = await apiClient.get<ClientExportBundle>(endpoints.admin.clients.export);
+  return data;
+}
+
+export async function exportClient(id: string) {
+  const { data } = await apiClient.get<ClientExportBundle>(endpoints.admin.clients.exportOne(id));
+  return data;
+}
+
+export async function importClients(clients: ClientExportEntry[]) {
+  const { data } = await apiClient.post<ImportClientsResponse>(endpoints.admin.clients.import, { clients });
+  return data;
+}
+
+export type { ClientExportBundle, ClientExportEntry, ImportClientsResponse };
 
 export type AdminUserClient2faStatus = { client_totp_enabled: boolean };
 

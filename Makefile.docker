@@ -1,18 +1,63 @@
-COMPOSE := docker compose
-FILE := docker-compose.yml
+# Docker workflow for AuthService.
+#
+# Compose files live in deploy/docker/ and are referenced by absolute path, so
+# every target works from any directory:
+#   make -f Makefile.docker up
+#   make -f Makefile.docker dev
+#
+# Paths inside the compose files are relative to deploy/docker/ as well.
 
-.PHONY: help build up down restart ps logs logs-backend logs-frontend shell-backend shell-db shell-redis migrate clean
+# Repository root = directory of this Makefile (independent of $(CURDIR)).
+ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+DOCKER_DIR := $(ROOT)/deploy/docker
+
+COMPOSE := docker compose
+FILE := $(DOCKER_DIR)/docker-compose.yml
+EXAMPLES_FILE := $(DOCKER_DIR)/docker-compose.examples.yml
+DEV_FILE := $(DOCKER_DIR)/docker-compose.dev.yml
+
+# Optional extra compose file(s), e.g. `COMPOSE_OVERRIDE=docker-compose.traffic-test.yml make -f Makefile.docker up`
+# Relative names are resolved against deploy/docker/, then against the repo root.
+COMPOSE_OVERRIDE ?=
+compose_file = $(if $(filter /%,$(1)),$(1),$(if $(wildcard $(ROOT)/$(1)),$(ROOT)/$(1),$(DOCKER_DIR)/$(1)))
+override_args = $(foreach o,$(COMPOSE_OVERRIDE),-f $(call compose_file,$(o)))
+
+COMPOSE_F_ARGS = -f $(FILE) $(override_args)
+COMPOSE_EXAMPLES_ARGS = -f $(FILE) -f $(EXAMPLES_FILE) $(override_args)
+COMPOSE_DEV_ARGS = -f $(DEV_FILE) $(override_args)
+
+.PHONY: help build up down restart ps logs logs-backend logs-frontend logs-dev-portal logs-tenant-manager shell-backend shell-db shell-redis migrate wait-db clean \
+	build-examples up-examples down-examples seed-examples seed-local-admin seed-tenant-demo logs-demos \
+	dev dev-ui dev-build dev-up dev-down dev-restart dev-ps dev-logs dev-logs-ui dev-shell dev-migrate dev-clean
 
 help:
 	@echo "Docker workflow commands:"
+	@echo "  --- dev (hot reload) ---"
+	@echo "  make -f Makefile.docker dev            # backend (cargo watch) + postgres + redis + migrations"
+	@echo "  make -f Makefile.docker dev-ui         # dev stack + Vite dashboard on :5174"
+	@echo "  make -f Makefile.docker dev-logs       # Tail backend dev logs"
+	@echo "  make -f Makefile.docker dev-logs-ui    # Tail Vite dashboard dev logs"
+	@echo "  make -f Makefile.docker dev-shell      # Shell in backend dev container"
+	@echo "  make -f Makefile.docker dev-migrate    # Apply backend/migrations/*.sql to dev DB"
+	@echo "  make -f Makefile.docker dev-down       # Stop dev stack"
+	@echo "  make -f Makefile.docker dev-clean      # Stop dev stack + remove volumes (DB + build cache)"
+	@echo "  --- prod-like stack (deploy/docker/docker-compose.yml) ---"
 	@echo "  make -f Makefile.docker build          # Build all services"
 	@echo "  make -f Makefile.docker up             # Start all services in background"
+	@echo "  make -f Makefile.docker build-examples # Build Auth + Python iframe demos"
+	@echo "  make -f Makefile.docker up-examples    # Start Auth stack + demos (7010-7013, 9898, 9999)"
+	@echo "  make -f Makefile.docker seed-examples     # Bootstrap admin + import demo OAuth clients"
+	@echo "  make -f Makefile.docker seed-local-admin # Local admin (works when DB already has users)"
+	@echo "  make -f Makefile.docker down-examples  # Stop Auth stack + demos"
+	@echo "  make -f Makefile.docker logs-demos     # Tail Python demo container logs"
+	@echo "  Optional: COMPOSE_OVERRIDE=docker-compose.traffic-test.yml (traffic test env tweaks)"
 	@echo "  make -f Makefile.docker down           # Stop and remove services"
 	@echo "  make -f Makefile.docker restart        # Restart all services"
 	@echo "  make -f Makefile.docker ps             # Show service status"
 	@echo "  make -f Makefile.docker logs           # Tail logs for all services"
 	@echo "  make -f Makefile.docker logs-backend   # Tail backend logs"
-	@echo "  make -f Makefile.docker logs-frontend  # Tail dashboard logs"
+	@echo "  make -f Makefile.docker logs-frontend  # Tail admin dashboard logs"
+	@echo "  make -f Makefile.docker logs-dev-portal # Tail dev portal UI logs"
 	@echo "  make -f Makefile.docker shell-backend  # Open shell in backend container"
 	@echo "  make -f Makefile.docker shell-db       # Open psql shell"
 	@echo "  make -f Makefile.docker shell-redis    # Open redis-cli shell"
@@ -20,46 +65,148 @@ help:
 	@echo "  make -f Makefile.docker clean          # Down + remove volumes"
 
 build:
-	$(COMPOSE) -f $(FILE) build
+	$(COMPOSE) $(COMPOSE_F_ARGS) build
+
+build-examples:
+	$(COMPOSE) $(COMPOSE_EXAMPLES_ARGS) build
 
 up:
-	$(COMPOSE) -f $(FILE) up -d --build
+	$(COMPOSE) $(COMPOSE_F_ARGS) up -d --build
+
+up-examples:
+	$(COMPOSE) $(COMPOSE_EXAMPLES_ARGS) up -d --build
+
+down-examples:
+	$(COMPOSE) $(COMPOSE_EXAMPLES_ARGS) down
+
+seed-examples:
+	@chmod +x $(ROOT)/examples/python/scripts/docker-seed-demo-stack.sh
+	@$(ROOT)/examples/python/scripts/docker-seed-demo-stack.sh
+
+seed-local-admin:
+	@chmod +x $(ROOT)/scripts/docker-local-admin.sh
+	@COMPOSE_FILE=$(FILE) $(ROOT)/scripts/docker-local-admin.sh
+
+seed-tenant-demo:
+	@chmod +x $(ROOT)/scripts/docker-tenant-user-demo.sh
+	@COMPOSE_FILE=$(FILE) $(ROOT)/scripts/docker-tenant-user-demo.sh
+
+logs-demos:
+	$(COMPOSE) $(COMPOSE_EXAMPLES_ARGS) logs -f --tail=100 demo-7010 demo-7011 demo-7012 demo-9898 demo-9999
 
 down:
-	$(COMPOSE) -f $(FILE) down
+	$(COMPOSE) $(COMPOSE_F_ARGS) down
 
 restart:
-	$(COMPOSE) -f $(FILE) restart
+	$(COMPOSE) $(COMPOSE_F_ARGS) restart
 
 ps:
-	$(COMPOSE) -f $(FILE) ps
+	$(COMPOSE) $(COMPOSE_F_ARGS) ps
 
 logs:
-	$(COMPOSE) -f $(FILE) logs -f --tail=200
+	$(COMPOSE) $(COMPOSE_F_ARGS) logs -f --tail=200
 
 logs-backend:
-	$(COMPOSE) -f $(FILE) logs -f --tail=200 backend
+	$(COMPOSE) $(COMPOSE_F_ARGS) logs -f --tail=200 backend
 
 logs-frontend:
-	$(COMPOSE) -f $(FILE) logs -f --tail=200 dashboard-ui
+	$(COMPOSE) $(COMPOSE_F_ARGS) logs -f --tail=200 dashboard-ui
+
+logs-dev-portal:
+	$(COMPOSE) $(COMPOSE_F_ARGS) logs -f --tail=200 dev-portal-ui
+
+logs-tenant-manager:
+	$(COMPOSE) $(COMPOSE_F_ARGS) logs -f --tail=200 tenant-manager-ui
 
 shell-backend:
-	$(COMPOSE) -f $(FILE) exec backend /bin/sh
+	$(COMPOSE) $(COMPOSE_F_ARGS) exec backend /bin/sh
 
 shell-db:
-	$(COMPOSE) -f $(FILE) exec postgres psql -U auth -d auth
+	$(COMPOSE) $(COMPOSE_F_ARGS) exec postgres psql -U auth -d auth
 
 shell-redis:
-	$(COMPOSE) -f $(FILE) exec redis redis-cli
+	$(COMPOSE) $(COMPOSE_F_ARGS) exec redis redis-cli
+
+# ---------------------------------------------------------------- dev (hot reload)
+
+# dev: build+start the dev stack, wait for Postgres, apply migrations.
+dev: dev-up wait-db-dev dev-migrate
+	@echo ""
+	@echo "AuthService dev stack is up:"
+	@echo "  API        http://localhost:8080/health"
+	@echo "  Postgres   localhost:5435 (auth/auth, db auth)"
+	@echo "  Redis      localhost:6380"
+	@echo "  Logs       make -f Makefile.docker dev-logs"
+	@echo "  Dashboard  make -f Makefile.docker dev-ui"
+
+dev-ui: dev
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui up -d dashboard-ui
+	@echo "  Dashboard  http://localhost:5174"
+
+dev-build:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) build
+
+# Build the dev image only when it is missing; `make dev-build` forces a rebuild.
+dev-up:
+	@if [ -z "$$($(COMPOSE) $(COMPOSE_DEV_ARGS) images -q backend)" ]; then \
+		echo "Building dev image (first run) ..."; \
+		$(COMPOSE) $(COMPOSE_DEV_ARGS) build backend; \
+	fi
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) up -d
+
+dev-down:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui down
+
+dev-restart:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui restart
+
+dev-ps:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui ps
+
+dev-logs:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) logs -f --tail=200 backend
+
+dev-logs-ui:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui logs -f --tail=200 dashboard-ui
+
+dev-shell:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) exec backend /bin/bash
+
+dev-migrate:
+	@set -e; for f in $(MIGRATION_SQL); do \
+		echo "Applying $${f#$(ROOT)/}..."; \
+		$(COMPOSE) $(COMPOSE_DEV_ARGS) exec -T postgres psql -v ON_ERROR_STOP=1 -U auth -d auth < "$$f" >/dev/null; \
+	done; echo "Migrations applied."
+
+dev-clean:
+	$(COMPOSE) $(COMPOSE_DEV_ARGS) --profile ui down -v --remove-orphans
+
+wait-db-dev:
+	@echo "Waiting for dev postgres ..."
+	@set -e; for i in $$(seq 1 60); do \
+		if $(COMPOSE) $(COMPOSE_DEV_ARGS) exec -T postgres pg_isready -U auth -d auth >/dev/null 2>&1; then \
+			echo "postgres ready"; exit 0; \
+		fi; \
+		sleep 2; \
+	done; echo "postgres did not become ready" >&2; exit 1
+
+wait-db:
+	@echo "Waiting for postgres ..."
+	@set -e; for i in $$(seq 1 60); do \
+		if $(COMPOSE) $(COMPOSE_F_ARGS) exec -T postgres pg_isready -U auth -d auth >/dev/null 2>&1; then \
+			echo "postgres ready"; exit 0; \
+		fi; \
+		sleep 2; \
+	done; echo "postgres did not become ready" >&2; exit 1
 
 # Apply every .sql file under backend/migrations/ (0001, 0002, 0003, …). Idempotent IF NOT EXISTS / IF NOT EXISTS columns.
-MIGRATION_SQL := $(sort $(wildcard backend/migrations/*.sql))
+MIGRATION_SQL := $(sort $(wildcard $(ROOT)/backend/migrations/*.sql))
 
-migrate:
+migrate: wait-db
 	@set -e; for f in $(MIGRATION_SQL); do \
-		echo "Applying $$f..."; \
-		$(COMPOSE) -f $(FILE) exec -T postgres psql -U auth -d auth < "$$f"; \
-	done
+		echo "Applying $${f#$(ROOT)/}..."; \
+		$(COMPOSE) $(COMPOSE_F_ARGS) exec -T postgres psql -v ON_ERROR_STOP=1 -U auth -d auth < "$$f" >/dev/null; \
+	done; echo "Migrations applied."
 
 clean:
-	$(COMPOSE) -f $(FILE) down -v --remove-orphans
+	$(COMPOSE) $(COMPOSE_F_ARGS) down -v --remove-orphans

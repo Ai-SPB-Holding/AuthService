@@ -24,6 +24,7 @@ export type AdminSessionInfo = {
   is_client_settings_member: boolean;
   /** Listed in `AUTH__GLOBAL_ADMIN_USER_IDS` or `AUTH__AUTH_SERVICE_DEPLOYMENT_ADMINS` on the API. */
   is_deployment_global_admin: boolean;
+  totp_enabled: boolean;
 };
 
 export type SettingsUpdatePayload = {

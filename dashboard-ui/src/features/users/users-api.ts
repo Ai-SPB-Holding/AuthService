@@ -1,15 +1,23 @@
 import { apiClient } from "@/shared/api/http-client";
 import { endpoints } from "@/shared/api/endpoints";
-import type { User, UserListOrder, UserListSort } from "@/shared/types/user";
+import type { User, UserListFilters, UserListOrder, UserListSort } from "@/shared/types/user";
 
 export async function listUsers(
-  search: string,
+  filters: UserListFilters = {},
   sort: UserListSort = "created_at",
   order: UserListOrder = "desc",
 ) {
   const { data } = await apiClient.get<User[]>(endpoints.admin.users.list, {
     params: {
-      ...(search.trim() ? { q: search.trim() } : {}),
+      ...(filters.q?.trim() ? { q: filters.q.trim() } : {}),
+      ...(filters.tenant_id?.trim() ? { tenant_id: filters.tenant_id.trim() } : {}),
+      ...(filters.is_active !== undefined ? { is_active: filters.is_active } : {}),
+      ...(filters.is_locked !== undefined ? { is_locked: filters.is_locked } : {}),
+      ...(filters.email_verified !== undefined ? { email_verified: filters.email_verified } : {}),
+      ...(filters.totp_enabled !== undefined ? { totp_enabled: filters.totp_enabled } : {}),
+      ...(filters.registration_source?.trim()
+        ? { registration_source: filters.registration_source.trim() }
+        : {}),
       sort,
       order,
     },

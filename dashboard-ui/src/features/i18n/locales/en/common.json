@@ -1,0 +1,56 @@
+{
+  "language": {
+    "label": "Language",
+    "names": {
+      "en": "English",
+      "ru": "Russian",
+      "th": "Thai",
+      "ar": "Arabic",
+      "zh": "Chinese"
+    }
+  },
+  "actions": {
+    "save": "Save",
+    "cancel": "Cancel",
+    "remove": "Remove",
+    "delete": "Delete",
+    "edit": "Edit",
+    "create": "Create",
+    "close": "Close",
+    "refresh": "Refresh",
+    "retry": "Retry",
+    "dismiss": "Dismiss",
+    "copy": "Copy",
+    "copied": "Copied",
+    "logout": "Log out",
+    "signIn": "Sign in",
+    "signOut": "Sign out",
+    "back": "Back",
+    "confirm": "Confirm",
+    "generate": "Generate",
+    "loading": "Loading…",
+    "processing": "Processing…"
+  },
+  "status": {
+    "active": "Active",
+    "inactive": "Inactive",
+    "locked": "Locked",
+    "verified": "Verified",
+    "pending": "Pending",
+    "enabled": "Enabled",
+    "disabled": "Disabled",
+    "yes": "Yes",
+    "no": "No"
+  },
+  "errors": {
+    "title": "Something went wrong",
+    "loadFailed": "Could not load data",
+    "saveFailed": "Could not save changes",
+    "unauthorized": "You are not authorized",
+    "tryAgain": "Try again"
+  },
+  "empty": {
+    "noResults": "No results found",
+    "noData": "No data yet"
+  }
+}

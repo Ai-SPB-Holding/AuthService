@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useTranslation } from "react-i18next";
 
 import { useAuditQuery } from "@/features/audit/use-audit-query";
 import { getErrorMessage } from "@/shared/api/api-error";
@@ -27,6 +28,8 @@ function formatWhen(iso: string) {
 }
 
 export function AuditPage() {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   const [limitStr, setLimitStr] = useState("100");
   const limit = Math.min(500, Math.max(1, Number.parseInt(limitStr, 10) || 100));
   const { data, isLoading, error, isError, refetch } = useAuditQuery(limit);
@@ -40,7 +43,7 @@ export function AuditPage() {
         <div className="flex w-full max-w-xs items-end gap-2">
           <div className="flex-1">
             <label className="mb-1 block text-xs text-slate-500" htmlFor="audit-limit">
-              Max rows
+              {t("audit.maxRows")}
             </label>
             <Input
               id="audit-limit"
@@ -52,15 +55,15 @@ export function AuditPage() {
             />
           </div>
           <Button type="button" variant="outline" onClick={() => void refetch()}>
-            Refresh
+            {tCommon("actions.refresh")}
           </Button>
         </div>
       </div>
 
       {isError && error && (
-        <InlineError message={getErrorMessage(error)} title="Could not load audit log">
+        <InlineError message={getErrorMessage(error)} title={t("audit.loadError")}>
           <Button className="mt-3" variant="outline" type="button" onClick={() => void refetch()}>
-            Try again
+            {tCommon("errors.tryAgain")}
           </Button>
         </InlineError>
       )}
@@ -69,7 +72,7 @@ export function AuditPage() {
 
       {!isError && !isLoading && (data?.length ?? 0) === 0 && (
         <EmptyState
-          title="No audit entries"
+          title={t("audit.empty")}
           description="Nothing to show yet, or the audit tables are not deployed. See migration 0003 for the admin audit log."
         />
       )}
@@ -80,25 +83,25 @@ export function AuditPage() {
           columns={[
             {
               key: "occurred_at",
-              title: "Time",
+              title: t("audit.timestamp"),
               render: (row) => <span className="whitespace-nowrap">{formatWhen(row.occurred_at)}</span>,
             },
-            { key: "source", title: "Source" },
-            { key: "action", title: "Action" },
+            { key: "source", title: t("audit.source") },
+            { key: "action", title: t("audit.action") },
             {
               key: "user_id",
-              title: "User / subject",
+              title: t("audit.subject"),
               render: (row) => row.user_id ?? "—",
             },
             {
               key: "success",
-              title: "OK",
-              render: (row) => (row.success == null ? "—" : row.success ? "Yes" : "No"),
+              title: t("audit.success"),
+              render: (row) => (row.success == null ? "—" : row.success ? tCommon("status.yes") : tCommon("status.no")),
             },
-            { key: "target", title: "Target", render: (row) => row.target ?? "—" },
+            { key: "target", title: t("audit.target"), render: (row) => row.target ?? "—" },
             {
               key: "details",
-              title: "Details",
+              title: t("audit.details"),
               render: (row) => <span className="max-w-xs font-mono text-xs break-all">{formatDetails(row.details)}</span>,
             },
           ]}

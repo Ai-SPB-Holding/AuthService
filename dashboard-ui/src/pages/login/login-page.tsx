@@ -1,5 +1,6 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { z } from "zod";
@@ -14,12 +15,14 @@ import {
   getAuthenticatorHelp,
 } from "@/shared/lib/authenticator-apps";
 import { env } from "@/shared/config/env";
+import { tenantIdField } from "@/shared/lib/tenant-id";
 import { Button } from "@/shared/ui/button";
 import { Card } from "@/shared/ui/card";
 import { Input } from "@/shared/ui/input";
+import { LanguageSwitcher } from "@/shared/ui/language-switcher";
 
 const loginSchema = z.object({
-  tenant_id: z.string().uuid(),
+  tenant_id: tenantIdField,
   email: z.string().email(),
   password: z.string().min(8),
   audience: z.string().min(2),
@@ -28,6 +31,8 @@ const loginSchema = z.object({
 type LoginFormValues = z.infer<typeof loginSchema>;
 
 export function LoginPage() {
+  const { t } = useTranslation("admin");
+  const { t: tCommon } = useTranslation("common");
   const navigate = useNavigate();
   const { login, isLoading, isAuthenticated, isBootstrapping } = useAuth();
   const finishLoginWithTokens = useAuthStore((s) => s.finishLoginWithTokens);
@@ -38,6 +43,8 @@ export function LoginPage() {
   const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
   const [enrollAudience, setEnrollAudience] = useState<string | null>(null);
   const [otpauthUrl, setOtpauthUrl] = useState<string | null>(null);
+  const [enrollQrSvgBase64, setEnrollQrSvgBase64] = useState<string | null>(null);
+  const [enrollSecretBase32, setEnrollSecretBase32] = useState<string | null>(null);
   const [enrollCode, setEnrollCode] = useState("");
   const [mfaCode, setMfaCode] = useState("");
   const [mfaStepUpToken, setMfaStepUpToken] = useState<string | null>(null);
@@ -83,6 +90,8 @@ export function LoginPage() {
         try {
           const s = await totpSetupRequest(r.enrollmentToken);
           setOtpauthUrl(s.otpauth_url);
+          setEnrollQrSvgBase64(s.qr_svg_base64 ?? null);
+          setEnrollSecretBase32(s.secret_base32);
           setEnrollmentToken(r.enrollmentToken);
           setEnrollAudience(r.audience);
           setLoginSubView("enroll");
@@ -111,7 +120,7 @@ export function LoginPage() {
     }
     const code = enrollCode.trim();
     if (code.length < 6) {
-      form.setError("root", { message: "Enter the 6-digit code from your authenticator app." });
+      form.setError("root", { message: t("login.enterAuthenticatorCode") });
       return;
     }
     form.clearErrors("root");
@@ -131,6 +140,8 @@ export function LoginPage() {
       setEnrollmentToken(null);
       setEnrollAudience(null);
       setOtpauthUrl(null);
+      setEnrollQrSvgBase64(null);
+      setEnrollSecretBase32(null);
       navigateAfterSession();
     } catch (e) {
       form.setError("root", { message: getErrorMessage(e) });
@@ -145,7 +156,7 @@ export function LoginPage() {
     }
     const code = mfaCode.trim();
     if (code.length < 6) {
-      form.setError("root", { message: "Enter the 6-digit code from your authenticator app." });
+      form.setError("root", { message: t("login.enterAuthenticatorCode") });
       return;
     }
     form.clearErrors("root");
@@ -170,6 +181,8 @@ export function LoginPage() {
     setEnrollmentToken(null);
     setEnrollAudience(null);
     setOtpauthUrl(null);
+    setEnrollQrSvgBase64(null);
+    setEnrollSecretBase32(null);
     setEnrollCode("");
     form.clearErrors("root");
   }
@@ -186,7 +199,7 @@ export function LoginPage() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
         <p className="text-sm text-slate-600 dark:text-slate-300" role="status">
-          Restoring session…
+          {t("login.restoring")}
         </p>
       </div>
     );
@@ -194,16 +207,19 @@ export function LoginPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4 dark:bg-slate-950">
-      <Card className="w-full max-w-md space-y-4 p-6">
+      <Card className="w-full max-w-md space-y-4 p-4 sm:p-6">
+        <div className="flex justify-end">
+          <LanguageSwitcher />
+        </div>
         <div className="flex items-center gap-3">
           <img
             src="/icons.png"
-            alt="Auth Service logo"
+            alt={t("shell.logoAlt")}
             className="brand-logo h-12 w-12 rounded-full object-cover"
           />
           <div>
-            <h1 className="text-xl font-semibold">Admin Sign In</h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400">Secure access to Auth Service dashboard</p>
+            <h1 className="text-xl font-semibold">{t("login.title")}</h1>
+            <p className="text-sm text-slate-500 dark:text-slate-400">{t("login.subtitle")}</p>
             <p className="mt-1 text-xs text-amber-800 dark:text-amber-200/90" data-testid="env-banner">
               Environment: {env.envName} — confirm the site URL matches your organization before entering credentials.
             </p>
@@ -212,9 +228,9 @@ export function LoginPage() {
 
         {loginSubView === "mfa" && (
           <div className="space-y-3 rounded-md border border-sky-200 bg-sky-50/80 p-4 dark:border-sky-900/50 dark:bg-sky-950/30">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Two-factor code</h2>
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{t("login.twoFactorCode")}</h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Enter the 6-digit code from your authenticator app (TOTP) to finish signing in.
+              {t("login.mfaSignInHint")}
             </p>
             <Input
               inputMode="numeric"
@@ -222,14 +238,14 @@ export function LoginPage() {
               placeholder="6-digit code"
               value={mfaCode}
               onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-              aria-label="MFA TOTP code"
+              aria-label={t("login.mfaCode")}
             />
             <div className="flex flex-wrap gap-2">
               <Button type="button" className="flex-1" disabled={enrollBusy} onClick={() => void onCompleteMfaLogin()}>
-                {enrollBusy ? "…" : "Verify and continue"}
+                {enrollBusy ? "…" : t("login.verifyContinue")}
               </Button>
               <Button type="button" variant="outline" disabled={enrollBusy} onClick={onCancelMfa}>
-                Back
+                {tCommon("actions.back")}
               </Button>
             </div>
           </div>
@@ -237,12 +253,12 @@ export function LoginPage() {
 
         {loginSubView === "enroll" && (
           <div className="space-y-3 rounded-md border border-amber-200 bg-amber-50/80 p-4 dark:border-amber-900/50 dark:bg-amber-950/30">
-            <h2 className="text-sm font-semibold text-amber-950 dark:text-amber-100">Set up two-factor authentication (TOTP)</h2>
+            <h2 className="text-sm font-semibold text-amber-950 dark:text-amber-100">{t("login.twoFactorSetup")}</h2>
             <p className="text-xs text-amber-900/90 dark:text-amber-200/90">
-              Your organization requires 2FA. All options below use the same time-based 6-digit standard (Google Authenticator, Microsoft, Authy, etc.).
+              {t("login.twoFactorSetupHint")}
             </p>
             <label className="block text-xs font-medium text-amber-950 dark:text-amber-100" htmlFor="enroll-app">
-              Authenticator app
+              {t("login.authenticatorApp")}
             </label>
             <select
               id="enroll-app"
@@ -257,9 +273,22 @@ export function LoginPage() {
               ))}
             </select>
             <p className="text-xs text-amber-900/90 dark:text-amber-200/80">{getAuthenticatorHelp(authenticatorApp)}</p>
+            {enrollQrSvgBase64 && (
+              <img
+                src={`data:image/svg+xml;base64,${enrollQrSvgBase64}`}
+                alt={t("login.qrSetupAlt")}
+                className="mx-auto h-48 w-48 rounded-md border border-amber-200 bg-white p-2 dark:border-amber-800/60"
+              />
+            )}
             {otpauthUrl && (
               <p className="break-all font-mono text-xs text-slate-700 dark:text-slate-300">
                 {otpauthUrl}
+              </p>
+            )}
+            {enrollSecretBase32 && (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                <span className="text-slate-500">{t("login.secret")}: </span>
+                {enrollSecretBase32}
               </p>
             )}
             <Input
@@ -268,14 +297,14 @@ export function LoginPage() {
               placeholder="6-digit code"
               value={enrollCode}
               onChange={(e) => setEnrollCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
-              aria-label="Authenticator code"
+              aria-label={t("login.authenticatorCode")}
             />
             <div className="flex flex-wrap gap-2">
               <Button type="button" className="flex-1" disabled={enrollBusy} onClick={() => void onCompleteTotpEnroll()}>
-                {enrollBusy ? "…" : "Confirm and continue"}
+                {enrollBusy ? "…" : t("login.confirmContinue")}
               </Button>
               <Button type="button" variant="outline" disabled={enrollBusy} onClick={onCancelEnroll}>
-                Cancel
+                {tCommon("actions.cancel")}
               </Button>
             </div>
           </div>
@@ -290,7 +319,7 @@ export function LoginPage() {
           <Input
             id="login-tenant"
             autoComplete="off"
-            placeholder="Tenant UUID"
+            placeholder={t("login.tenant")}
             aria-invalid={!!form.formState.errors.tenant_id}
             aria-describedby={form.formState.errors.tenant_id ? "login-tenant-err" : undefined}
             {...form.register("tenant_id")}
@@ -306,7 +335,7 @@ export function LoginPage() {
             id="login-email"
             type="email"
             autoComplete="email"
-            placeholder="Email"
+            placeholder={t("login.email")}
             aria-invalid={!!form.formState.errors.email}
             {...form.register("email")}
             disabled={loginSubView !== "none"}
@@ -319,7 +348,7 @@ export function LoginPage() {
             id="login-password"
             type="password"
             autoComplete="current-password"
-            placeholder="Password"
+            placeholder={t("login.password")}
             aria-invalid={!!form.formState.errors.password}
             {...form.register("password")}
             disabled={loginSubView !== "none"}
@@ -331,7 +360,7 @@ export function LoginPage() {
           <Input
             id="login-audience"
             autoComplete="off"
-            placeholder="Audience"
+            placeholder={t("login.audience")}
             aria-invalid={!!form.formState.errors.audience}
             {...form.register("audience")}
             disabled={loginSubView !== "none"}
@@ -341,7 +370,7 @@ export function LoginPage() {
           )}
 
           <Button type="submit" className="w-full" disabled={isLoading || enrollBusy || loginSubView !== "none"}>
-            {isLoading || enrollBusy ? "Signing in…" : "Sign In"}
+            {isLoading || enrollBusy ? "…" : t("login.submit")}
           </Button>
         </form>
       </Card>

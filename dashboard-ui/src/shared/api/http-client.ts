@@ -25,6 +25,11 @@ function isAuthNoRetryPath(config: InternalAxiosRequestConfig): boolean {
   return url.includes("auth/login") || url.includes("auth/register");
 }
 
+function isTwoFactorPath(config: InternalAxiosRequestConfig): boolean {
+  const url = String(config.url ?? "");
+  return url.includes("/2fa/");
+}
+
 async function ensureFreshToken() {
   if (!refreshingTokenPromise) {
     refreshingTokenPromise = useAuthStore
@@ -73,7 +78,9 @@ apiClient.interceptors.response.use(
     }
 
     if (originalRequest._authRetry) {
-      await useAuthStore.getState().logout();
+      if (!isTwoFactorPath(originalRequest)) {
+        await useAuthStore.getState().logout();
+      }
       return Promise.reject(parseApiError(error));
     }
 
@@ -87,7 +94,9 @@ apiClient.interceptors.response.use(
       }
       return await apiClient(originalRequest);
     } catch (e) {
-      await useAuthStore.getState().logout();
+      if (!isTwoFactorPath(originalRequest)) {
+        await useAuthStore.getState().logout();
+      }
       return Promise.reject(parseApiError(e));
     }
   },

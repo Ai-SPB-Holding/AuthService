@@ -1,0 +1,56 @@
+{
+  "language": {
+    "label": "语言",
+    "names": {
+      "en": "英语",
+      "ru": "俄语",
+      "th": "泰语",
+      "ar": "阿拉伯语",
+      "zh": "中文"
+    }
+  },
+  "actions": {
+    "save": "保存",
+    "cancel": "取消",
+    "remove": "移除",
+    "delete": "删除",
+    "edit": "编辑",
+    "create": "创建",
+    "close": "关闭",
+    "refresh": "刷新",
+    "retry": "重试",
+    "dismiss": "忽略",
+    "copy": "复制",
+    "copied": "已复制",
+    "logout": "退出登录",
+    "signIn": "登录",
+    "signOut": "退出",
+    "back": "返回",
+    "confirm": "确认",
+    "generate": "生成",
+    "loading": "加载中…",
+    "processing": "处理中…"
+  },
+  "status": {
+    "active": "启用",
+    "inactive": "停用",
+    "locked": "已锁定",
+    "verified": "已验证",
+    "pending": "待处理",
+    "enabled": "已启用",
+    "disabled": "已禁用",
+    "yes": "是",
+    "no": "否"
+  },
+  "errors": {
+    "title": "出现错误",
+    "loadFailed": "无法加载数据",
+    "saveFailed": "无法保存更改",
+    "unauthorized": "您没有权限",
+    "tryAgain": "请重试"
+  },
+  "empty": {
+    "noResults": "未找到结果",
+    "noData": "暂无数据"
+  }
+}

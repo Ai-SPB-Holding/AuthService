@@ -12,17 +12,24 @@ import {
   type PatchUserPayload,
 } from "@/features/users/users-api";
 import { isAppApiError } from "@/shared/api/api-error";
-import type { UserListOrder, UserListSort } from "@/shared/types/user";
+import type { UserListFilters, UserListOrder, UserListSort } from "@/shared/types/user";
 
-export const usersQueryKey = (search: string, sort: UserListSort, order: UserListOrder) =>
-  ["users", "list", { search, sort, order }] as const;
+export const usersQueryKey = (
+  filters: UserListFilters,
+  sort: UserListSort,
+  order: UserListOrder,
+) => ["users", "list", { filters, sort, order }] as const;
 
 const usersListKeyPrefix = ["users", "list"] as const;
 
-export function useUsersQuery(search: string, sort: UserListSort, order: UserListOrder) {
+export function useUsersQuery(
+  filters: UserListFilters,
+  sort: UserListSort,
+  order: UserListOrder,
+) {
   return useQuery({
-    queryKey: usersQueryKey(search, sort, order),
-    queryFn: () => listUsers(search, sort, order),
+    queryKey: usersQueryKey(filters, sort, order),
+    queryFn: () => listUsers(filters, sort, order),
     staleTime: 15_000,
     retry: (count, err) => {
       if (isAppApiError(err) && (err.httpStatus === 404 || err.httpStatus === 405)) {

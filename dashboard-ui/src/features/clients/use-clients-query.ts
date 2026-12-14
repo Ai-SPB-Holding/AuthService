@@ -4,10 +4,14 @@ import {
   type ClientWritePayload,
   createClient,
   deleteClient,
+  exportClient,
+  exportClients,
   generateClientId,
+  importClients,
   listClients,
   updateClient,
 } from "@/features/clients/clients-api";
+import type { ClientExportEntry } from "@/shared/types/client-export";
 import { isAppApiError } from "@/shared/api/api-error";
 
 export const clientsQueryKey = ["admin", "clients", "list"] as const;
@@ -61,3 +65,15 @@ export function useGenerateClientIdMutation() {
     mutationFn: generateClientId,
   });
 }
+
+export function useImportClientsMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (clients: ClientExportEntry[]) => importClients(clients),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: clientsQueryKey });
+    },
+  });
+}
+
+export { exportClient, exportClients };
